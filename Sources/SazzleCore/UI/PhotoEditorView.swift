@@ -8,6 +8,8 @@ public struct PhotoEditorView: View {
 
     @State private var sourceImage: CGImage?
     @State private var previewNSImage: NSImage?
+    @State private var detailSource: CGImage?
+    @State private var detailFrame: (EditorEdits, NSImage)?
     @State private var edits: EditorEdits = .identity
     @State private var undoStack: [EditorEdits] = []
     @State private var redoStack: [EditorEdits] = []
@@ -94,6 +96,16 @@ public struct PhotoEditorView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: activeTab)
         .onAppear { loadPhoto() }
         .onChange(of: path) { _, _ in loadPhoto() }
+        .task(id: viewport.scale > 1 && detailSource != nil ? previewEdits : nil) {
+            guard viewport.scale > 1, let detailSource else { detailFrame = nil; return }
+            let request = previewEdits
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            let frame = await Task.detached(priority: .utility) {
+                PhotoEditorEngine.render(detailSource, edits: request)
+            }.value
+            guard !Task.isCancelled else { return }
+            detailFrame = (request, NSImage(cgImage: frame, size: NSSize(width: frame.width, height: frame.height)))
+        }
         .onChange(of: previewEdits) { _, _ in refreshPreview() }
         .onChange(of: activeTab) { _, _ in finishGesture() }
         .onDisappear { loadTask?.cancel(); renderTask?.cancel() }
@@ -339,7 +351,7 @@ public struct PhotoEditorView: View {
             let fitted = CGSize(width: image.size.width * scale, height: image.size.height * scale)
             let size = CGSize(width: fitted.width * viewport.scale, height: fitted.height * viewport.scale)
             ZStack {
-                Image(nsImage: image).resizable().interpolation(.high)
+                Image(nsImage: detailFrame?.0 == previewEdits ? (detailFrame?.1 ?? image) : image).resizable().interpolation(.high)
                 if activeTab == 2 && !comparingOriginal { cropOverlay(size) }
                 TuneScrollView(
                     change: { dx, dy in tune(dx: dx, dy: dy, width: fitted.width) },
@@ -454,6 +466,8 @@ public struct PhotoEditorView: View {
         renderTask = nil
         activeTab = 0
         sourceImage = nil
+        detailSource = nil
+        detailFrame = nil
         previewNSImage = nil
         edits = .identity
         undoStack = []
@@ -465,13 +479,15 @@ public struct PhotoEditorView: View {
         let url = URL(fileURLWithPath: path)
         loadTask = Task { @MainActor in
             do {
-                let (size, preview) = try await Task.detached(priority: .userInitiated) {
+                let (size, preview, detail) = try await Task.detached(priority: .userInitiated) {
                     let full = try ImageEngine.decodeCGImage(at: url)
-                    return (CGSize(width: full.width, height: full.height), ImageEngine.resize(full, rule: .maxEdge(1600)))
+                    let detail = max(full.width, full.height) > 1600 ? ImageEngine.resize(full, rule: .maxEdge(4096)) : nil
+                    return (CGSize(width: full.width, height: full.height), ImageEngine.resize(full, rule: .maxEdge(1600)), detail)
                 }.value
                 guard !Task.isCancelled else { return }
                 originalSize = size
                 sourceImage = preview
+                detailSource = detail
                 refreshPreview()
             } catch {
                 if !Task.isCancelled { loadError = error.localizedDescription }

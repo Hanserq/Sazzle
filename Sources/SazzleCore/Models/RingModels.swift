@@ -290,6 +290,7 @@ public enum RingLayout {
     private static let officePdf: Ring = alignedSubRing(
         .officePdf,
         items: [
+            RingItem(id: "pdf-edit", label: "Edit", sub: "PDF"),
             RingItem(id: "pdf-split", label: "Split", sub: "pages"),
             RingItem(id: "pdf-rotate", label: "Rotate", sub: "90° ›"),
             RingItem(id: "pdf-images", label: "Images", sub: "extract"),
@@ -570,6 +571,7 @@ public enum RingLayout {
         "pdf-numbers": "Number Pages",
         "pdf-watermark": "Watermark PDF",
         "pdf-pages": "Arrange Pages",
+        "pdf-edit": "Edit PDF",
     ]
 
     public static func labelOf(_ id: String) -> String? {

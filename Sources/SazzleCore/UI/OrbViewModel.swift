@@ -7,11 +7,13 @@ public enum ActiveSidePanel: Equatable {
     case none
     case workshop
     case editor(path: String, toDownloads: Bool)
+    case pdfEditor(path: String, toDownloads: Bool)
     case pages(path: String)
     case summary
 
     var isEditor: Bool {
         if case .editor = self { return true }
+        if case .pdfEditor = self { return true }
         return false
     }
 }
@@ -174,7 +176,7 @@ public final class OrbViewModel: ObservableObject {
     public var currentCoreText: CoreText {
         let editingName: String?
         switch sidePanel {
-        case .editor(let path, _), .pages(let path):
+        case .editor(let path, _), .pdfEditor(let path, _), .pages(let path):
             editingName = URL(fileURLWithPath: path).lastPathComponent
         default:
             editingName = nil
@@ -586,6 +588,15 @@ public final class OrbViewModel: ObservableObject {
 
         if target == WorkshopCatalog.photoEditorId {
             openEditor(path: paths[0], toDownloads: toDownloads)
+            return
+        }
+        if target == WorkshopCatalog.pdfEditorId {
+            guard paths.count == 1, PDFEngine.isPDF(URL(fileURLWithPath: paths[0])) else {
+                setStatus(CoreStatus(title: "Edit PDF", hint: "Choose one PDF", tone: .error), clearAfter: 4)
+                return
+            }
+            sidePanel = .pdfEditor(path: paths[0], toDownloads: toDownloads)
+            onPanelLayoutUpdate?(sidePanel, panelSizePreset)
             return
         }
         if target == WorkshopCatalog.pdfPagesId {

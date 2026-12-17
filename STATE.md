@@ -1,4 +1,4 @@
-Completed: centered photo studio, floating adjustment list, live preview, gesture tools and hover sound removal. Haptics and completion chime retained.
-Next: user checks gestures, preview smoothness, window dragging and orb return. No desktop automation.
+Completed: photo zoom/pan and continuous adjustment wheel. PDF Studio adds annotations, signature capture, form interaction, page editing and Save Copy.
+Next: user tests pinch, drag, signature placement, reopened PDFs and page edits. Video is deferred. No desktop automation.
 Verify sequentially with export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 swift build && swift run SazzleVerify && ./scripts/build-app.sh

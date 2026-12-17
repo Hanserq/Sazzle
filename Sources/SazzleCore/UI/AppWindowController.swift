@@ -670,7 +670,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                 edgePadding: 16
             )
             vm.panelPlacementSide = .trailing
-        case .editor:
+        case .editor, .pdfEditor:
             guard preEditorOrbFrame == nil else { return }
             preEditorOrbFrame = orbPanel.frame
             nextFrame = ScreenLayout.editorFrame(in: vf)
@@ -1048,7 +1048,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
 
     private func showOrb(nearCursor: Bool = false, activate: Bool) {
         summonedByDrag = false
-        if nearCursor {
+        if nearCursor && !vm.sidePanel.isEditor {
             positionOrbNear(point: NSEvent.mouseLocation, offsetAside: false)
         }
         presentOrb(activate: activate)
@@ -1109,6 +1109,10 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
 
     private func hideOrb() {
         guard isOrbPresented else { return }
+        if case .pdfEditor = vm.sidePanel {
+            NotificationCenter.default.post(name: .requestPDFClose, object: vm)
+            return
+        }
         autoHideWorkItem?.cancel()
         selectionWorkItem?.cancel()
         summonedByDrag = false
@@ -1196,6 +1200,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     @objc private func openWorkshop() {
+        if case .pdfEditor = vm.sidePanel { hideOrb(); return }
         showOrb(nearCursor: !isOrbPresented, activate: true)
         vm.toggleWorkshop(true)
     }
@@ -1384,6 +1389,10 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+            if case .pdfEditor = self.vm.sidePanel, event.window === self.orbPanel {
+                // Let PDFKit and text fields handle editing shortcuts and Escape.
+                return event
+            }
             if flags == .command && chars == "," {
                 self.vm.toggleWorkshop()
                 return nil

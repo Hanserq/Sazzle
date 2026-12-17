@@ -80,6 +80,7 @@ public struct WorkspacesState: Codable, Equatable {
 public enum WorkshopCatalog {
     public static let aiSummaryId = "ai-summary"
     public static let photoEditorId = "photo-edit"
+    public static let pdfEditorId = "pdf-edit"
     public static let pdfPagesId = "pdf-pages"
     public static let minSlots = 2
     public static let maxSlots = 10
@@ -177,6 +178,7 @@ public enum WorkshopCatalog {
         CatalogEntry(id: "pdf-ocr", label: "Searchable", sub: "OCR", title: "Searchable PDF (OCR text layer)", category: .office),
         CatalogEntry(id: "pdf-numbers", label: "Numbers", sub: "1 2 3", title: "Number every page of a PDF", category: .office),
         CatalogEntry(id: "pdf-watermark", label: "Watermark", sub: "text", title: "Watermark every page of a PDF", category: .office),
+        CatalogEntry(id: pdfEditorId, label: "Edit", sub: "PDF", title: "PDF Studio (annotate, sign and organize)", category: .office),
         CatalogEntry(id: pdfPagesId, label: "Pages", sub: "arrange", title: "Arrange PDF pages (reorder, turn, remove)", category: .office),
         CatalogEntry(id: aiSummaryId, label: "AI ✦", sub: "summary", title: "AI Summary (Apple Intelligence)", category: .office),
 
@@ -311,7 +313,7 @@ public enum WorkshopCatalog {
         case .officeData:
             return ["json", "tsv", "yaml", "xml", "sql", "md-table", "toml", "jsonl"]
         case .officePdf:
-            return ["pdf-split", "pdf-rotate", "pdf-images", "pdf-unlock", "pdf-ocr", "pdf-numbers", "pdf-watermark", pdfPagesId]
+            return [pdfEditorId, "pdf-split", "pdf-rotate", "pdf-images", "pdf-unlock", "pdf-ocr", "pdf-numbers", "pdf-watermark", pdfPagesId]
         case .video:
             return ["mp4", "mov", "webm", "mkv", "avi", "vid-gif", "video-tools-nav"]
         case .videoTools:

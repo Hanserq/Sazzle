@@ -99,6 +99,7 @@ public enum CoreTextEngine {
         case "pdf-ocr": return "to make scanned text searchable"
         case "pdf-numbers": return "to number every page"
         case "pdf-watermark": return "to stamp your words on every page"
+        case "pdf-edit": return "to edit and sign"
         case "pdf-pages": return "to arrange the pages"
         case WorkshopCatalog.aiSummaryId: return "to explain it with AI"
         case "vid-compress": return "to shrink video file size"

@@ -167,6 +167,43 @@ struct SazzleVerifyRunner {
             try check(rendered.width == 150 && rendered.height == 300, "cropped output matches dimensions")
         }
 
+        await runTest("PDF Studio signature, editable text, pages, undo and save copy") {
+            let image = dir.appendingPathComponent("studio.png")
+            try ImageEngine.encodeData(makeTestImage(width: 240, height: 300), format: "png", quality: 100).data.write(to: image)
+            let source = try PDFEngine.mergeToPDF(inputs: [image, image], outDir: dir, options: .default)
+            let url = URL(fileURLWithPath: source.path)
+            let original = try Data(contentsOf: url)
+            try await MainActor.run {
+                let workspace = WorkshopCatalog.defaultWorkspaces[0]
+                let tiles = WorkshopCatalog.buildRings(for: workspace, aiSupported: false)[.officePdf]?.items ?? []
+                try check(tiles.contains { $0.id == WorkshopCatalog.pdfEditorId } && tiles.contains { $0.id == WorkshopCatalog.pdfPagesId }, "Edit and Pages both reachable")
+                let session = try PDFStudio(source: url)
+                let page = session.document.page(at: 0)!
+                let signature = PDFStudio.ink([[CGPoint(x: 20, y: 35), CGPoint(x: 40, y: 10), CGPoint(x: 65, y: 55)],
+                                               [CGPoint(x: 35, y: 25), CGPoint(x: 70, y: 25)]], color: .black, width: 2)
+                try check(signature?.paths?.count == 2, "signature stores both strokes")
+                let text = PDFAnnotation(bounds: CGRect(x: 20, y: 75, width: 100, height: 30), forType: .freeText, withProperties: nil)
+                text.contents = "Sazzle"
+                session.add([(page, signature!), (page, text)])
+                session.undo()
+                try check(page.annotations.isEmpty && session.canRedo, "undo markup")
+                session.redo()
+                session.rotate(page, by: 90)
+                session.movePage(0, to: 1)
+                session.insert([PDFPage()], at: 1)
+                session.delete(0)
+                session.undo()
+                try check(session.document.pageCount == 3 && session.document.page(at: 2) === page, "restore page order")
+                let out = try session.saveCopy(toDownloads: false)
+                let result = try PDFEngine.openDocument(at: out)
+                let saved = result.page(at: 2)
+                try check(saved?.rotation == 90 && saved?.annotations.contains(where: { $0.contents == "Sazzle" }) == true, "rotation and editable text persist")
+                try check(saved?.annotations.contains(where: { $0.paths?.count == 2 }) == true, "signature is still vector ink")
+                let untouched = try Data(contentsOf: url)
+                try check(url != out && untouched == original, "source remains unchanged")
+            }
+        }
+
         await runTest("PDF merge, numbers, watermark, rotate, split, compress, arrange") {
             let img1 = dir.appendingPathComponent("a.png")
             let img2 = dir.appendingPathComponent("b.png")
