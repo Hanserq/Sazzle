@@ -1,0 +1,175 @@
+import CoreGraphics
+import CoreImage
+import Foundation
+
+public struct EditorCrop: Equatable, Codable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public static let full = EditorCrop(x: 0, y: 0, width: 1, height: 1)
+}
+
+public struct EditorAdjust: Equatable, Codable {
+    public var brightness: Double // -100..100
+    public var contrast: Double   // -100..100
+    public var saturation: Double // -100..100
+    public var warmth: Double     // -100..100
+
+    public static let none = EditorAdjust(brightness: 0, contrast: 0, saturation: 0, warmth: 0)
+}
+
+public struct EditorEdits: Equatable, Codable {
+    public var rotation: Int // 0, 90, 180, 270 clockwise
+    public var flipH: Bool
+    public var flipV: Bool
+    public var crop: EditorCrop?
+    public var scale: Double // 0.01..1.0
+    public var adjust: EditorAdjust
+
+    public static let identity = EditorEdits(rotation: 0, flipH: false, flipV: false, crop: nil, scale: 1.0, adjust: .none)
+}
+
+public struct EditorLook: Identifiable, Equatable {
+    public let id: String
+    public let label: String
+    public let adjust: EditorAdjust
+}
+
+public enum EditorLooks {
+    public static let all: [EditorLook] = [
+        EditorLook(id: "original", label: "Original", adjust: .none),
+        EditorLook(id: "vivid", label: "Vivid", adjust: EditorAdjust(brightness: 0, contrast: 15, saturation: 35, warmth: 0)),
+        EditorLook(id: "bright", label: "Bright", adjust: EditorAdjust(brightness: 25, contrast: -5, saturation: 0, warmth: 0)),
+        EditorLook(id: "warm", label: "Warm", adjust: EditorAdjust(brightness: 0, contrast: 0, saturation: 10, warmth: 40)),
+        EditorLook(id: "cool", label: "Cool", adjust: EditorAdjust(brightness: 0, contrast: 0, saturation: 5, warmth: -40)),
+        EditorLook(id: "dramatic", label: "Dramatic", adjust: EditorAdjust(brightness: -10, contrast: 45, saturation: -20, warmth: 0)),
+        EditorLook(id: "fade", label: "Fade", adjust: EditorAdjust(brightness: 10, contrast: -30, saturation: -25, warmth: 0)),
+        EditorLook(id: "mono", label: "Mono", adjust: EditorAdjust(brightness: 0, contrast: 15, saturation: -100, warmth: 0)),
+        EditorLook(id: "noir", label: "Noir", adjust: EditorAdjust(brightness: -10, contrast: 50, saturation: -100, warmth: 0)),
+    ]
+}
+
+public enum PhotoEditorEngine {
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    public static func rotatedSize(width: Int, height: Int, rotation: Int) -> (width: Int, height: Int) {
+        (rotation == 90 || rotation == 270) ? (height, width) : (width, height)
+    }
+
+    public static func outputSize(originalWidth: Int, originalHeight: Int, edits: EditorEdits) -> (width: Int, height: Int) {
+        let frame = rotatedSize(width: originalWidth, height: originalHeight, rotation: edits.rotation)
+        let cw: Int
+        let ch: Int
+        if let crop = edits.crop {
+            cw = max(1, min(frame.width, Int((crop.width * Double(frame.width)).rounded())))
+            ch = max(1, min(frame.height, Int((crop.height * Double(frame.height)).rounded())))
+        } else {
+            cw = frame.width
+            ch = frame.height
+        }
+        let s = min(max(edits.scale, 0.01), 1.0)
+        return (max(1, Int((Double(cw) * s).rounded())), max(1, Int((Double(ch) * s).rounded())))
+    }
+
+    public static func turn(_ edits: EditorEdits, clockwise: Bool) -> EditorEdits {
+        var next = edits
+        next.rotation = (edits.rotation + (clockwise ? 90 : 270)) % 360
+        next.flipH = edits.flipV
+        next.flipV = edits.flipH
+        if let c = edits.crop {
+            next.crop = clockwise
+                ? EditorCrop(x: 1 - c.y - c.height, y: c.x, width: c.height, height: c.width)
+                : EditorCrop(x: c.y, y: 1 - c.x - c.width, width: c.height, height: c.width)
+        }
+        return next
+    }
+
+    public static func flip(_ edits: EditorEdits, horizontal: Bool) -> EditorEdits {
+        var next = edits
+        if horizontal {
+            next.flipH.toggle()
+            if var c = next.crop {
+                c.x = 1 - c.x - c.width
+                next.crop = c
+            }
+        } else {
+            next.flipV.toggle()
+            if var c = next.crop {
+                c.y = 1 - c.y - c.height
+                next.crop = c
+            }
+        }
+        return next
+    }
+
+    public static func render(_ source: CGImage, edits: EditorEdits) -> CGImage {
+        var img = source
+        switch edits.rotation {
+        case 90: img = ImageEngine.transform(img, mode: "rot-r")
+        case 180: img = ImageEngine.transform(img, mode: "rot-180")
+        case 270: img = ImageEngine.transform(img, mode: "rot-l")
+        default: break
+        }
+        if edits.flipH { img = ImageEngine.transform(img, mode: "flip-h") }
+        if edits.flipV { img = ImageEngine.transform(img, mode: "flip-v") }
+
+        if let c = edits.crop {
+            let x = max(0, min(img.width - 1, Int((c.x * Double(img.width)).rounded())))
+            let y = max(0, min(img.height - 1, Int((c.y * Double(img.height)).rounded())))
+            let w = max(1, min(img.width - x, Int((c.width * Double(img.width)).rounded())))
+            let h = max(1, min(img.height - y, Int((c.height * Double(img.height)).rounded())))
+            if let cropped = img.cropping(to: CGRect(x: x, y: y, width: w, height: h)) {
+                img = cropped
+            }
+        }
+
+        if edits.scale < 0.999 {
+            let tw = max(1, Int((Double(img.width) * edits.scale).rounded()))
+            let th = max(1, Int((Double(img.height) * edits.scale).rounded()))
+            img = ImageEngine.resizeExact(img, width: tw, height: th)
+        }
+
+        let a = edits.adjust
+        if a == .none { return img }
+
+        var ci = CIImage(cgImage: img)
+
+        // Brightness, Contrast, Saturation
+        if let color = CIFilter(name: "CIColorControls") {
+            color.setValue(ci, forKey: kCIInputImageKey)
+            color.setValue(a.brightness / 250.0, forKey: kCIInputBrightnessKey)
+            color.setValue(1.0 + a.contrast / 130.0, forKey: kCIInputContrastKey)
+            color.setValue(max(0.0, 1.0 + a.saturation / 100.0), forKey: kCIInputSaturationKey)
+            if let out = color.outputImage { ci = out }
+        }
+
+        // Warmth (temperature shift around 6500K)
+        if abs(a.warmth) > 0.5, let temp = CIFilter(name: "CITemperatureAndTint") {
+            temp.setValue(ci, forKey: kCIInputImageKey)
+            temp.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
+            let shifted = 6500.0 - a.warmth * 20.0
+            temp.setValue(CIVector(x: shifted, y: 0), forKey: "inputTargetNeutral")
+            if let out = temp.outputImage { ci = out }
+        }
+
+        return ciContext.createCGImage(ci, from: ci.extent) ?? img
+    }
+
+    public static func saveEdited(
+        input: URL,
+        edits: EditorEdits,
+        outDir: URL?,
+        quality: Int = 92,
+        oxipngPath: String? = nil
+    ) throws -> URL {
+        let source = try ImageEngine.decodeCGImage(at: input)
+        let edited = render(source, edits: edits)
+        let ext = ImageEngine.ownWritableExt(input)
+        let (data, finalExt) = try ImageEngine.encodeData(edited, format: ext, quality: quality, oxipngPath: oxipngPath)
+        let outURL = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: "edited", ext: finalExt)
+        try data.write(to: outURL, options: .atomic)
+        return outURL
+    }
+}

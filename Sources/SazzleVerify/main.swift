@@ -1,0 +1,849 @@
+import AVFoundation
+import CoreGraphics
+import Foundation
+import ImageIO
+import PDFKit
+import SazzleCore
+
+final class MockModuleURLProtocol: URLProtocol {
+    static var payloads: [String: Data] = [:]
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: NSError(domain: "MockURL", code: -1))
+            return
+        }
+        guard let data = Self.payloads[url.absoluteString] else {
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let resp = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Length": "\(data.count)"]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        // Deliver in two chunks so URLSession fires didWriteData reaching 100% right before finish
+        let mid = max(1, data.count / 2)
+        client?.urlProtocol(self, didLoad: data.prefix(mid))
+        if mid < data.count {
+            client?.urlProtocol(self, didLoad: data.suffix(data.count - mid))
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+    if !condition() {
+        throw NSError(domain: "SazzleVerify", code: 1, userInfo: [NSLocalizedDescriptionKey: "ASSERTION FAILED: \(message)"])
+    }
+}
+
+func makeTestImage(width: Int = 48, height: Int = 36) -> CGImage {
+    var rgba = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            let i = (y * width + x) * 4
+            rgba[i]     = UInt8((x * 255) / max(width - 1, 1))
+            rgba[i + 1] = UInt8((y * 255) / max(height - 1, 1))
+            rgba[i + 2] = 140
+            rgba[i + 3] = 255
+        }
+    }
+    return ImageEngine.makeCGImage(rgba: rgba, width: width, height: height)!
+}
+
+@main
+struct SazzleVerifyRunner {
+    static func main() async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sazzle-verify-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var passed = 0
+        func runTest(_ name: String, _ block: () async throws -> Void) async {
+            do {
+                try await block()
+                print("PASS  \(name)")
+                passed += 1
+            } catch {
+                fputs("FAIL  \(name): \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+
+        await runTest("Ring geometry & sector hit-testing") {
+            let cat = RingLayout.baseRings[.category]!
+            try check(cat.items.count == 5, "category ring has 5 rooms")
+            let center = CGPoint(x: 150, y: 150)
+            let inside = RingLayout.zoneAt(point: center, center: center, ring: cat)
+            try check(inside.zone == .core, "center hits dead zone")
+            let top = RingLayout.zoneAt(point: CGPoint(x: 150, y: 65), center: center, ring: cat)
+            if case .item(_, let item) = top.zone {
+                try check(item.id == "cat-photo", "top slice hits cat-photo")
+            } else {
+                try check(false, "expected item hit")
+            }
+            for i in 0..<cat.items.count {
+                let bounds = RingLayout.segmentPath(ring: cat, index: i, center: center).boundingRect
+                try check(bounds.minX >= 25 && bounds.maxX <= 275 && bounds.minY >= 25 && bounds.maxY <= 275, "segment \(i) centered in stage")
+            }
+            let legacyJSON = Data("{}".utf8)
+            let decodedSettings = try JSONDecoder().decode(StoredSettings.self, from: legacyJSON)
+            try check(!decodedSettings.keepOrbVisible && decodedSettings.summonOnDrag, "default on-demand orb settings")
+        }
+
+        await runTest("Image encode & decode round-trips (14 formats incl. WebP/QOI/HDR/HEIC/AVIF)") {
+            let cg = makeTestImage(width: 48, height: 36)
+            for fmt in ["jpg", "png", "heic", "avif", "tiff", "bmp", "gif", "ico", "icns", "qoi", "hdr", "ppm", "svg", "webp"] {
+                let (data, ext) = try ImageEngine.encodeData(cg, format: fmt, quality: 85)
+                try check(!data.isEmpty, "non-empty output for \(fmt)")
+                let outURL = dir.appendingPathComponent("test.\(ext)")
+                try data.write(to: outURL)
+                if fmt != "svg" {
+                    let decoded = try ImageEngine.decodeCGImage(at: outURL)
+                    try check(decoded.width > 0 && decoded.height > 0, "decoded \(fmt)")
+                }
+            }
+        }
+
+        await runTest("Photo Editor transforms, crop & CoreImage render") {
+            let cg = makeTestImage(width: 40, height: 20)
+            var edits = EditorEdits.identity
+            edits = PhotoEditorEngine.turn(edits, clockwise: true)
+            try check(edits.rotation == 90, "rotation 90")
+            let size = PhotoEditorEngine.outputSize(originalWidth: 40, originalHeight: 20, edits: edits)
+            try check(size.width == 20 && size.height == 40, "swapped dimensions")
+            edits.adjust.contrast = 25
+            edits.adjust.warmth = 30
+            let rendered = PhotoEditorEngine.render(cg, edits: edits)
+            try check(rendered.width == 20 && rendered.height == 40, "rendered dimensions")
+        }
+
+        await runTest("PDF merge, numbers, watermark, rotate, split, compress, arrange") {
+            let img1 = dir.appendingPathComponent("a.png")
+            let img2 = dir.appendingPathComponent("b.png")
+            try ImageEngine.encodeData(makeTestImage(width: 100, height: 120), format: "png", quality: 100).data.write(to: img1)
+            try ImageEngine.encodeData(makeTestImage(width: 100, height: 120), format: "png", quality: 100).data.write(to: img2)
+
+            let merged = try PDFEngine.mergeToPDF(inputs: [img1, img2], outDir: dir, options: .default)
+            let pdfURL = URL(fileURLWithPath: merged.path)
+            let doc = try PDFEngine.openDocument(at: pdfURL)
+            try check(doc.pageCount == 2, "merged 2 pages")
+
+            let numbered = try PDFEngine.numberPages(input: pdfURL, outDir: dir)
+            let watermarked = try PDFEngine.watermarkPDF(input: pdfURL, text: "CONFIDENTIAL", outDir: dir)
+            let rotated = try PDFEngine.rotatePDF(input: pdfURL, outDir: dir)
+            let split = try PDFEngine.splitPDF(input: pdfURL, outDir: dir, onPage: { _, _ in })
+            let items = try PDFEngine.loadArrangeItems(input: pdfURL)
+            let arranged = try PDFEngine.saveArrangedPages(input: pdfURL, items: Array(items.reversed()), outDir: dir)
+
+            try check(FileManager.default.fileExists(atPath: numbered.path), "numbered pdf")
+            try check(FileManager.default.fileExists(atPath: watermarked.path), "watermarked pdf")
+            try check(FileManager.default.fileExists(atPath: rotated.path), "rotated pdf")
+            try check(split.pages == 2, "split 2 pdfs")
+            try check(FileManager.default.fileExists(atPath: arranged.path), "arranged pdf")
+        }
+
+        await runTest("Tabular & Office conversions (CSV/JSON/XLSX/YAML/TOML/SQL/DOCX/EPUB/ODT/PDF/PPTX)") {
+            let csvURL = dir.appendingPathComponent("sample.csv")
+            try "name,score\nAlice,95\nBob,88\n".write(to: csvURL, atomically: true, encoding: .utf8)
+            for target in ["json", "jsonl", "xlsx", "yaml", "toml", "xml", "sql", "md-table", "tsv"] {
+                let item = try OfficeDataEngine.convert(input: csvURL, target: target, outDir: dir, options: .default, typstPath: nil, onPage: { _, _ in })
+                try check(FileManager.default.fileExists(atPath: item.path), "tabular \(target)")
+            }
+
+            let mdURL = dir.appendingPathComponent("note.md")
+            try "# Heading\n\nHello Sazzle world.\n\n- Item 1\n".write(to: mdURL, atomically: true, encoding: .utf8)
+            for target in ["docx", "html", "txt", "rtf", "epub", "odt", "pdf", "pptx"] {
+                let item = try OfficeDataEngine.convert(input: mdURL, target: target, outDir: dir, options: .default, typstPath: nil, onPage: { _, _ in })
+                try check(FileManager.default.fileExists(atPath: item.path), "doc \(target)")
+            }
+        }
+
+        await runTest("Subtitle conversions (SRT -> VTT/ASS/LRC/SBV/TTML/TXT/MD/DOCX)") {
+            let srtURL = dir.appendingPathComponent("clip.srt")
+            let srt = "1\n00:00:01,000 --> 00:00:03,500\nHello world\n\n2\n00:00:04,000 --> 00:00:06,200\nSecond line\n"
+            try srt.write(to: srtURL, atomically: true, encoding: .utf8)
+            for target in ["tr-vtt", "tr-ass", "tr-lrc", "tr-sbv", "tr-ttml", "tr-txt", "tr-md", "tr-docx"] {
+                let item = try TranscribeSubtitleEngine.convertSubtitle(input: srtURL, target: target, outDir: dir)
+                try check(FileManager.default.fileExists(atPath: item.path), "subtitle \(target)")
+            }
+        }
+
+        await runTest("Archives (ZIP + WinZip AES-256 + TAR.GZ + Extract)") {
+            let fileA = dir.appendingPathComponent("hello.txt")
+            try "Secret payload 12345".write(to: fileA, atomically: true, encoding: .utf8)
+
+            let plainZip = try ArchiveEngine.pack(inputs: [fileA], target: "zip", outDir: dir, password: nil, sevenZipPath: nil)
+            let tarGz = try ArchiveEngine.pack(inputs: [fileA], target: "tar-gz", outDir: dir, password: nil, sevenZipPath: nil)
+            let lockedZip = try ArchiveEngine.pack(inputs: [fileA], target: "zip-lock", outDir: dir, password: "secret99", sevenZipPath: nil)
+
+            let extDir = dir.appendingPathComponent("out", isDirectory: true)
+            try FileManager.default.createDirectory(at: extDir, withIntermediateDirectories: true)
+            let extracted = try ArchiveEngine.extract(input: URL(fileURLWithPath: plainZip.path), outDir: extDir, password: nil, sevenZipPath: nil)
+
+            try check(FileManager.default.fileExists(atPath: plainZip.path), "plain zip")
+            try check(FileManager.default.fileExists(atPath: tarGz.path), "tar.gz")
+            try check(FileManager.default.fileExists(atPath: lockedZip.path), "AES-256 zip")
+            try check(FileManager.default.fileExists(atPath: extracted.path), "extracted zip")
+        }
+
+        await runTest("Fonts (SFNT <-> WOFF <-> EOT <-> WOFF2)") {
+            let dummyTables: [(tag: UInt32, data: Data)] = [
+                (0x68656164, Data(repeating: 0, count: 54)),
+                (0x6E616D65, Data(repeating: 0, count: 16)),
+            ]
+            let sfnt = FontEngine.SFNTFont(flavor: 0x00010000, tables: dummyTables)
+            let sfntBytes = FontEngine.writeSFNT(sfnt)
+            let woffBytes = FontEngine.writeWOFF(sfnt)
+            let eotBytes = FontEngine.writeEOT(sfnt)
+
+            try check(FontEngine.detectKind(sfntBytes) == .sfnt, "detect sfnt")
+            try check(FontEngine.detectKind(woffBytes) == .woff, "detect woff")
+            try check(FontEngine.detectKind(eotBytes) == .eot, "detect eot")
+
+            let roundTripped = try FontEngine.parseFont(data: woffBytes, kind: .woff)
+            try check(roundTripped.tables.count == 2, "woff round-trip")
+
+            if ImageEngine.findSystemTool("brotli") != nil {
+                let woff2Bytes = try FontEngine.writeWOFF2(sfnt)
+                try check(FontEngine.detectKind(woff2Bytes) == .woff2, "detect woff2")
+                let parsed2 = try FontEngine.parseFont(data: woff2Bytes, kind: .woff2)
+                try check(parsed2.tables.count == 2, "woff2 round-trip")
+            }
+        }
+
+        await runTest("On-Demand Module Catalog & Manager lifecycle") {
+            let ffReady = try await MainActor.run {
+                let mgr = ModuleManager(
+                    modelsDir: dir.appendingPathComponent("models"),
+                    toolsDir: dir.appendingPathComponent("tools")
+                )
+                try check(ModuleCatalog.all.count == 7, "catalog has 7 modules")
+                try check(!mgr.isReady(.upscaleFastFaces), "upscaleFastFaces not preinstalled")
+                try check(!mgr.isReady(.whisperTranscribe), "whisperTranscribe not preinstalled")
+                return mgr.isReady(.ffmpegMedia)
+            }
+            print("      (ffmpeg detected on system: \(ffReady))")
+        }
+
+        await runTest("Compress levels & live pre-drop estimate") {
+            let img = dir.appendingPathComponent("photo.png")
+            try ImageEngine.encodeData(makeTestImage(width: 240, height: 180), format: "png", quality: 100).data.write(to: img)
+            let est = CompressEngine.estimateAllLevels(paths: [img], ffmpegAvailable: true)
+            try check(est.count == 4, "4 compress level estimates")
+            let out = try CompressEngine.compressFile(input: img, level: .strong, outDir: dir, ffmpegPath: nil)
+            try check(FileManager.default.fileExists(atPath: out.path), "compressed output exists")
+        }
+
+        await runTest("Adversarial Submenu Anti-Jitter Matrix (all rings + motionless dwell + fast sweep)") {
+            func stagePoint(ring: Ring, index: Int, radius: CGFloat = 90) -> CGPoint {
+                let a = ring.angle(at: index)
+                return CGPoint(x: 150 + CGFloat(cos(a)) * radius, y: 150 + CGFloat(sin(a)) * radius)
+            }
+            func stagePoint(angleOffsetFromItem: Double, ring: Ring, index: Int, radius: CGFloat = 90) -> CGPoint {
+                let a = ring.angle(at: index) + angleOffsetFromItem
+                return CGPoint(x: 150 + CGFloat(cos(a)) * radius, y: 150 + CGFloat(sin(a)) * radius)
+            }
+            @MainActor func makeIsolatedVM() -> OrbViewModel {
+                let stateDir = dir.appendingPathComponent("vm-\(UUID().uuidString)", isDirectory: true)
+                return OrbViewModel(
+                    settingsStore: AppSettingsStore(directory: stateDir),
+                    historyStore: HistoryStore(directory: stateDir),
+                    moduleManager: ModuleManager(modelsDir: stateDir.appendingPathComponent("m"), toolsDir: stateDir.appendingPathComponent("t"))
+                )
+            }
+
+            let probeFile = dir.appendingPathComponent("probe.jpg").path
+            try Data("probe".utf8).write(to: URL(fileURLWithPath: probeFile))
+
+            let vm = await MainActor.run { makeIsolatedVM() }
+            // Wait up to 0.5s for async `sazzle-ai status` check so category ring doesn't mutate mid-traversal
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            let liveRings = await MainActor.run { vm.builtRings }
+            var verifiedTransitions = 0
+
+            // Find deterministic shortest nav path from .category to target using live builtRings
+            func navPath(to goal: RingId, in rings: [RingId: Ring]) -> [(RingId, Int)]? {
+                if goal == .category { return [] }
+                var visited: Set<RingId> = [.category]
+                var queue: [(RingId, [(RingId, Int)])] = [(.category, [])]
+                while !queue.isEmpty {
+                    let (curr, steps) = queue.removeFirst()
+                    guard let ring = rings[curr] else { continue }
+                    for (i, item) in ring.items.enumerated() {
+                        guard let nxt = item.nav, !visited.contains(nxt) else { continue }
+                        let nextSteps = steps + [(curr, i)]
+                        if nxt == goal { return nextSteps }
+                        visited.insert(nxt)
+                        queue.append((nxt, nextSteps))
+                    }
+                }
+                return nil
+            }
+
+            for parentId in RingId.allCases where parentId != .size && parentId != .custom {
+                guard let parentRing = liveRings[parentId], let pathToParent = navPath(to: parentId, in: liveRings) else { continue }
+                for (navIdx, navItem) in parentRing.items.enumerated() {
+                    guard let targetId = navItem.nav, let targetRing = liveRings[targetId] else { continue }
+                    let p = stagePoint(ring: parentRing, index: navIdx)
+                    let t0 = Date(timeIntervalSince1970: 10_000)
+
+                    try await MainActor.run {
+                        vm.startPicking(paths: [probeFile], toDownloads: false, fromPaste: false)
+                        for (stepRingId, stepIdx) in pathToParent {
+                            try check(vm.ringId == stepRingId, "expected \(stepRingId.rawValue) before nav click")
+                            let stepRing = vm.builtRings[stepRingId]!
+                            vm.handleStageClick(at: stagePoint(ring: stepRing, index: stepIdx))
+                        }
+                        try check(vm.ringId == parentId, "did not reach \(parentId.rawValue): got \(vm.ringId.rawValue)")
+                    }
+
+                    // 1) Sweep onto nav slice: must NOT fire prematurely at 0.05s or 0.14s
+                    try await MainActor.run {
+                        vm.updatePointer(pointInStage: CGPoint(x: 150, y: 150), isDrag: false, now: t0)
+                        vm.updatePointer(pointInStage: p, isDrag: false, now: t0)
+                        try check(vm.ringId == parentId, "\(parentId.rawValue) must not switch at 0.00s")
+                        vm.updatePointer(pointInStage: p, isDrag: false, now: t0.addingTimeInterval(0.05))
+                        try check(vm.ringId == parentId, "\(parentId.rawValue) must not switch at 0.05s")
+                        vm.updatePointer(pointInStage: p, isDrag: false, now: t0.addingTimeInterval(0.14))
+                        try check(vm.ringId == parentId, "\(parentId.rawValue) must not switch at 0.14s")
+
+                        // 2) Dwell completes at 0.25s -> switches into targetId
+                        vm.updatePointer(pointInStage: p, isDrag: false, now: t0.addingTimeInterval(0.25))
+                        try check(vm.ringId == targetId, "expected \(parentId.rawValue)->\(targetId.rawValue), got \(vm.ringId.rawValue)")
+
+                        // 3) Motionless + +-2.5deg jitter for 5 full seconds at same position -> MUST NEVER bounce back!
+                        for step in 1...10 {
+                            let jitterAngle = (step % 2 == 0 ? 0.02 : -0.02)
+                            let jp = stagePoint(angleOffsetFromItem: jitterAngle, ring: parentRing, index: navIdx)
+                            vm.updatePointer(pointInStage: jp, isDrag: false, now: t0.addingTimeInterval(0.25 + Double(step) * 0.5))
+                            try check(vm.ringId == targetId, "JITTER BOUNCE on \(parentId.rawValue)->\(targetId.rawValue) at step \(step)")
+                        }
+
+                        // 4) Move to neighboring slice in targetRing (if non-nav exists, test both slice switch & re-arm):
+                        if let backIdx = targetRing.items.firstIndex(where: { $0.nav == parentId }) {
+                            let otherIdx = (backIdx + 1) % targetRing.items.count
+                            let otherPt = stagePoint(ring: targetRing, index: otherIdx)
+                            vm.updatePointer(pointInStage: otherPt, isDrag: false, now: t0.addingTimeInterval(6.0))
+                            // Now return cleanly to Back and dwell 0.25s -> must return to parentId!
+                            let backPt = stagePoint(ring: targetRing, index: backIdx)
+                            vm.updatePointer(pointInStage: backPt, isDrag: false, now: t0.addingTimeInterval(6.1))
+                            try check(vm.ringId == targetId, "must dwell before going back")
+                            vm.updatePointer(pointInStage: backPt, isDrag: false, now: t0.addingTimeInterval(6.35))
+                            try check(vm.ringId == parentId, "did not return from \(targetId.rawValue) to \(parentId.rawValue)")
+                            // Holding on parent slice for another 2s must ALSO stay latched on parentId!
+                            vm.updatePointer(pointInStage: backPt, isDrag: false, now: t0.addingTimeInterval(8.35))
+                            try check(vm.ringId == parentId, "bounced back into \(targetId.rawValue) after returning to \(parentId.rawValue)")
+                        }
+                    }
+                    verifiedTransitions += 1
+                }
+            }
+            try check(verifiedTransitions >= 30, "expected >=30 verified bidirectional nav transitions, tested \(verifiedTransitions)")
+
+            // 5) Fast sweep across multiple nav tiles + real async motionless dwell (no follow-up move event!)
+            let liveCat = liveRings[.category]!
+            let filesIdx = liveCat.items.firstIndex(where: { $0.nav == .files }) ?? 4
+            let tSweep = Date(timeIntervalSince1970: 20_000)
+            try await MainActor.run {
+                vm.startPicking(paths: [probeFile], toDownloads: false, fromPaste: false)
+                for idx in 0..<4 {
+                    vm.updatePointer(pointInStage: stagePoint(ring: liveCat, index: idx), isDrag: false, now: tSweep.addingTimeInterval(Double(idx) * 0.04))
+                    try check(vm.ringId == .category, "fast sweep triggered premature nav at idx \(idx)")
+                }
+                // Land motionless on Files using wall-clock timer (zero extra mouseMoved calls):
+                vm.updatePointer(pointInStage: stagePoint(ring: liveCat, index: filesIdx), isDrag: false, now: Date())
+            }
+            try await Task.sleep(nanoseconds: 320_000_000)
+            try await MainActor.run {
+                try check(vm.ringId == .files, "motionless background dwell task must open .files cleanly")
+                vm.closePicking(markConsumed: false)
+            }
+        }
+
+        await runTest("Hands-free Selection Sync, Cancel Zombie Guard & Option-Resize Click") {
+            let f1 = dir.appendingPathComponent("big1.png")
+            let f2 = dir.appendingPathComponent("big2.png")
+            let f3 = dir.appendingPathComponent("big3.png")
+            try ImageEngine.encodeData(makeTestImage(width: 1600, height: 900), format: "png", quality: 100).data.write(to: f1)
+            try Data("2".utf8).write(to: f2)
+            try Data("3".utf8).write(to: f3)
+
+            let vm = await MainActor.run {
+                let stateDir = dir.appendingPathComponent("vm-handsfree-\(UUID().uuidString)", isDirectory: true)
+                return OrbViewModel(
+                    settingsStore: AppSettingsStore(directory: stateDir),
+                    historyStore: HistoryStore(directory: stateDir),
+                    moduleManager: ModuleManager(modelsDir: stateDir.appendingPathComponent("m"), toolsDir: stateDir.appendingPathComponent("t"))
+                )
+            }
+            var cancelCallbacks = 0
+
+            try await MainActor.run {
+                vm.onWheelCancelled = { cancelCallbacks += 1 }
+                // A) Open wheel with 0 selected files -> remains idle until user selects files
+                vm.beginHotkeySession(selection: [])
+                try check(vm.pickingPaths == nil && !vm.isRingOpen, "empty selection keeps wheel closed until file selected")
+
+                // B) User selects f1 -> wheel opens; traverses to Photo -> Formats; selects f2 + f3 live
+                vm.applyLiveSelection([f1.path])
+                try check(vm.pickingPaths == [f1.path], "opened wheel for 1st file")
+                let cat = RingLayout.baseRings[.category]!
+                vm.handleStageClick(at: CGPoint(x: 150 + CGFloat(cos(cat.angle(at: 0))) * 90, y: 150 + CGFloat(sin(cat.angle(at: 0))) * 90))
+                let photo = RingLayout.baseRings[.photo]!
+                let fmtIdx = photo.items.firstIndex(where: { $0.nav == .photoFormats })!
+                vm.handleStageClick(at: CGPoint(x: 150 + CGFloat(cos(photo.angle(at: fmtIdx))) * 90, y: 150 + CGFloat(sin(photo.angle(at: fmtIdx))) * 90))
+                try check(vm.ringId == .photoFormats, "navigated to photoFormats")
+
+                vm.applyLiveSelection([f1.path, f2.path, f3.path])
+                try check(vm.pickingPaths == [f1.path, f2.path, f3.path], "updated live to 3 files")
+                try check(vm.ringId == .photoFormats, "live file selection MUST NOT reset current submenu ringId")
+
+                // C) Two-finger cancel while Finder still reports same 3 files -> must NOT zombie-reopen!
+                vm.cancelPickingWheel()
+                try check(cancelCallbacks == 1 && vm.pickingPaths == nil, "two-finger cancel closes wheel")
+                for _ in 0..<5 {
+                    vm.applyLiveSelection([f1.path, f2.path, f3.path])
+                    try check(vm.pickingPaths == nil, "consumed selection MUST NOT zombie-reopen wheel")
+                }
+
+                // D) Selecting a DIFFERENT set re-arms; pasting must NOT be overwritten by Finder poll
+                vm.applyLiveSelection([f1.path, f2.path])
+                try check(vm.pickingPaths == [f1.path, f2.path], "changed selection opens wheel")
+                vm.startPicking(paths: [f3.path], toDownloads: true, fromPaste: true)
+                vm.applyLiveSelection([f1.path, f2.path, f3.path])
+                try check(vm.pickingPaths == [f3.path], "Finder poll must NOT clobber clipboard paste session")
+
+                // E) Hands-free Option key preset (720p) + release Option cleanly + click JPG
+                vm.beginHotkeySession(selection: [f1.path])
+                // Navigate to .photo, hold Option, hover 720p, release Option, click JPG
+                vm.handleStageClick(at: CGPoint(x: 150 + CGFloat(cos(cat.angle(at: 0))) * 90, y: 150 + CGFloat(sin(cat.angle(at: 0))) * 90))
+                vm.updateOptionKey(true)
+                try check(vm.ringId == .size, "Option opens .size")
+                let sizeRing = RingLayout.sizeRing
+                let p720Idx = sizeRing.items.firstIndex(where: { $0.id == "720p" })!
+                vm.updatePointer(pointInStage: CGPoint(x: 150 + CGFloat(cos(sizeRing.angle(at: p720Idx))) * 90, y: 150 + CGFloat(sin(sizeRing.angle(at: p720Idx))) * 90), isDrag: false)
+                try check(vm.activePreset == "720p", "720p preset hovered")
+                vm.updateOptionKey(false)
+                try check(vm.ringId == .photo, "releasing Option returns cleanly to .photo")
+                let jpgPt = CGPoint(x: 150 + CGFloat(cos(photo.angle(at: 0))) * 90, y: 150 + CGFloat(sin(photo.angle(at: 0))) * 90)
+                vm.handleStageClick(at: jpgPt)
+                try check(vm.pickingPaths == nil, "clicking JPG executes and closes picking")
+            }
+
+            // Wait cleanly until asynchronous conversion finishes (.ok or .error)
+            var finalStatus: CoreStatus? = nil
+            for _ in 0..<80 {
+                finalStatus = await MainActor.run { vm.status }
+                if finalStatus?.tone == .ok || finalStatus?.tone == .error { break }
+                try await Task.sleep(nanoseconds: 40_000_000)
+            }
+            try check(finalStatus?.tone == .ok, "expected .ok conversion status, got \(String(describing: finalStatus))")
+            let outPath = finalStatus?.outputs.first
+            try check(outPath != nil, "expected JPG output from hands-free click execution")
+            if let outPath {
+                let resized = try ImageEngine.decodeCGImage(at: URL(fileURLWithPath: outPath))
+                try check(resized.width == 1280 && resized.height == 720, "720p preset + JPG click produced \(resized.width)x\(resized.height)")
+            }
+            // Same Finder selection unchanged after click conversion MUST stay closed:
+            try await MainActor.run {
+                vm.applyLiveSelection([f1.path])
+                try check(vm.pickingPaths == nil, "completed click selection must not reopen wheel")
+
+                // F) Dragging files and dropping on CENTER core grabs them into hands-free picking mode!
+                let centerPt = CGPoint(x: 150, y: 150)
+                let cat = RingLayout.baseRings[.category]!
+                vm.handleDragEntered(paths: [f1.path, f2.path], pointInStage: centerPt)
+                let grabbed = vm.handleDragDrop(paths: [f1.path, f2.path], pointInStage: centerPt)
+                try check(grabbed && vm.pickingPaths == [f1.path, f2.path] && !vm.isDragging && vm.isRingOpen, "center drop MUST grab multiple files into hands-free picking")
+                vm.cancelPickingWheel()
+                try check(vm.pickingPaths == nil, "cancel after center grab closes cleanly")
+
+                // G) Dragging and dropping on a nav slice (e.g. Photo) grabs & opens Photo ring hands-free!
+                let catPhotoPt = CGPoint(x: 150 + CGFloat(cos(cat.angle(at: 0))) * 90, y: 150 + CGFloat(sin(cat.angle(at: 0))) * 90)
+                vm.handleDragEntered(paths: [f1.path], pointInStage: catPhotoPt)
+                let grabbedOnNav = vm.handleDragDrop(paths: [f1.path], pointInStage: catPhotoPt)
+                try check(grabbedOnNav && vm.pickingPaths == [f1.path] && vm.ringId == .photo, "drop on nav slice MUST grab file and enter .photo")
+                vm.closePicking(markConsumed: false)
+            }
+        }
+
+        await runTest("Adversarial Paths, Wrong-Password Archive & Corrupt Input Resilience") {
+            let weirdPNG = dir.appendingPathComponent("café résumé (final) 'v2' [test].png")
+            let weirdCSV = dir.appendingPathComponent("hello 'world' & data.csv")
+            let bogusPNG = dir.appendingPathComponent("corrupt_zero.png")
+            try ImageEngine.encodeData(makeTestImage(width: 64, height: 48), format: "png", quality: 100).data.write(to: weirdPNG)
+            try "col,val\n\"a,b\",42\n".write(to: weirdCSV, atomically: true, encoding: .utf8)
+            try Data().write(to: bogusPNG)
+
+            // Record-separator Finder output parser: dedup, directory trailing slash strip, drop missing paths, preserve Unicode/quotes
+            let parsed = FinderSelectionReader.parseSelectionOutput(
+                "\(weirdPNG.path)\u{001E}\(dir.path)/\u{001E}/no/such/path.png\u{001E}\(weirdPNG.path)\u{001E}\(weirdCSV.path)"
+            )
+            try check(parsed == [weirdPNG.path, dir.path, weirdCSV.path], "Finder parser edge cases: \(parsed)")
+
+            // Unicode/special filename conversions
+            let convWeird = try ImageEngine.convertImage(input: weirdPNG, target: "webp", outDir: dir, options: .default)
+            try check(FileManager.default.fileExists(atPath: convWeird.path), "special filename webp exists")
+            let csvOut = try OfficeDataEngine.convert(input: weirdCSV, target: "json", outDir: dir, options: .default, typstPath: nil, onPage: { _, _ in })
+            try check(FileManager.default.fileExists(atPath: csvOut.path), "special csv json exists")
+
+            // Wrong-password archive failure vs correct password extract
+            let secretFile = dir.appendingPathComponent("vault.txt")
+            try "top secret payload".write(to: secretFile, atomically: true, encoding: .utf8)
+            let locked = try ArchiveEngine.pack(inputs: [secretFile], target: "zip-lock", outDir: dir, password: "correct-horse", sevenZipPath: nil)
+            let extractOut = dir.appendingPathComponent("extracted_vault", isDirectory: true)
+            try FileManager.default.createDirectory(at: extractOut, withIntermediateDirectories: true)
+            var missingPwdPrompted = false
+            do {
+                _ = try ArchiveEngine.extract(input: URL(fileURLWithPath: locked.path), outDir: extractOut, password: nil, sevenZipPath: nil)
+            } catch {
+                missingPwdPrompted = error.localizedDescription.contains("password-protected")
+            }
+            try check(missingPwdPrompted, "missing password MUST report password-protected")
+
+            var wrongRejected = false
+            do {
+                _ = try ArchiveEngine.extract(input: URL(fileURLWithPath: locked.path), outDir: extractOut, password: "wrong-password", sevenZipPath: nil)
+            } catch {
+                wrongRejected = error.localizedDescription.contains("wrong password")
+            }
+            try check(wrongRejected, "wrong archive password MUST report wrong password")
+
+            let okExtract = try ArchiveEngine.extract(input: URL(fileURLWithPath: locked.path), outDir: extractOut, password: "correct-horse", sevenZipPath: nil)
+            try check(FileManager.default.fileExists(atPath: okExtract.path), "correct password extracts cleanly")
+            let recoveredText = try String(contentsOfFile: okExtract.path, encoding: .utf8)
+            try check(recoveredText == "top secret payload", "extracted payload byte mismatch: \(recoveredText)")
+
+            // Corrupt 0-byte input gracefully reports errors via pipeline without crashing
+            let mgr = await MainActor.run { ModuleManager(modelsDir: dir.appendingPathComponent("m"), toolsDir: dir.appendingPathComponent("t")) }
+            let batchErr = await ConversionPipeline.convertBatch(
+                paths: [bogusPNG.path, dir.appendingPathComponent("missing.png").path],
+                target: "jpg",
+                toDownloads: false,
+                preset: nil,
+                password: nil,
+                watermarkText: nil,
+                options: .default,
+                moduleManager: mgr,
+                useFallbackForModule: false,
+                onProgress: { _ in }
+            )
+            try check(batchErr.outputs.isEmpty && batchErr.errors.count == 2, "corrupt/missing batch should cleanly report 2 errors, got \(batchErr.errors.count)")
+        }
+
+        await runTest("Adaptive Display Bounds (4 corners, small displays, negative monitors, toast flip & timeout)") {
+            let screens = [
+                NSRect(x: 0, y: 0, width: 1440, height: 900),
+                NSRect(x: 0, y: 0, width: 1024, height: 640),              // Compact laptop / scaled resolution
+                NSRect(x: -1440, y: 120, width: 1440, height: 900),       // External display left of main
+            ]
+            let panelSizes = [
+                NSSize(width: 960, height: 630),
+                NSSize(width: 1120, height: 720),                         // Larger than 1024x640 screen!
+            ]
+            let pad: CGFloat = 16
+            let orbSz = NSSize(width: 320, height: 320)
+
+            for vf in screens {
+                let safe = ScreenLayout.safeBounds(for: vf, edgePadding: pad)
+                let corners: [(name: String, point: NSPoint, expectedSide: PanelPlacementSide)] = [
+                    ("top-right",    NSPoint(x: vf.maxX - 5, y: vf.maxY - 5),   .leading),
+                    ("bottom-right", NSPoint(x: vf.maxX - 5, y: vf.minY + 5),   .leading),
+                    ("top-left",     NSPoint(x: vf.minX + 5, y: vf.maxY - 5),   .trailing),
+                    ("bottom-left",  NSPoint(x: vf.minX + 5, y: vf.minY + 5),   .trailing),
+                ]
+
+                for corner in corners {
+                    let orbOrigin = ScreenLayout.clampedOrbOrigin(around: corner.point, orbSize: orbSz, offsetAside: true, visibleFrame: vf, edgePadding: pad)
+                    let orbRect = NSRect(origin: orbOrigin, size: orbSz)
+                    try check(orbRect.minX >= safe.minX - 0.5 && orbRect.maxX <= safe.maxX + 0.5, "orb horizontal OOB at \(corner.name)")
+                    try check(orbRect.minY >= safe.minY - 0.5 && orbRect.maxY <= safe.maxY + 0.5, "orb vertical OOB at \(corner.name)")
+
+                    for desired in panelSizes {
+                        let (pf, side) = ScreenLayout.sidePanelFrameAndSide(orbFrame: orbRect, desiredSize: desired, visibleFrame: vf, edgePadding: pad)
+                        try check(side == corner.expectedSide, "expected side \(corner.expectedSide) at \(corner.name), got \(side)")
+                        try check(pf.minX >= safe.minX - 0.5 && pf.maxX <= safe.maxX + 0.5, "panel horizontal OOB \(pf) in \(safe)")
+                        try check(pf.minY >= safe.minY - 0.5 && pf.maxY <= safe.maxY + 0.5, "panel vertical OOB \(pf) in \(safe)")
+
+                        let ret = ScreenLayout.orbReturnFrame(panelFrame: pf, side: side, orbSize: orbSz, visibleFrame: vf, edgePadding: pad)
+                        try check(ret.minX >= safe.minX - 0.5 && ret.maxX <= safe.maxX + 0.5, "return orb X OOB")
+                        try check(ret.minY >= safe.minY - 0.5 && ret.maxY <= safe.maxY + 0.5, "return orb Y OOB")
+                    }
+
+                    let toastSz = NSSize(width: 288, height: 140)
+                    let tOrigin = ScreenLayout.clampedToastOrigin(orbFrame: orbRect, toastSize: toastSz, visibleFrame: vf, edgePadding: pad)
+                    let tRect = NSRect(origin: tOrigin, size: toastSz)
+                    try check(tRect.minX >= safe.minX - 0.5 && tRect.maxX <= safe.maxX + 0.5, "toast horizontal OOB at \(corner.name)")
+                    try check(tRect.minY >= safe.minY - 0.5 && tRect.maxY <= safe.maxY + 0.5, "toast vertical OOB at \(corner.name)")
+
+                    let promptRect = ScreenLayout.clampedPromptOrbFrame(
+                        currentFrame: orbRect,
+                        promptSize: NSSize(width: 452, height: 320),
+                        visibleFrame: vf,
+                        edgePadding: pad
+                    )
+                    try check(promptRect.width >= 440, "prompt orb window wide enough for 408pt ModulePromptSheet")
+                    try check(promptRect.minX >= safe.minX - 0.5 && promptRect.maxX <= safe.maxX + 0.5, "prompt X OOB at \(corner.name)")
+                    try check(promptRect.minY >= safe.minY - 0.5 && promptRect.maxY <= safe.maxY + 0.5, "prompt Y OOB at \(corner.name)")
+                }
+            }
+
+            // Ensure default theme & timeout-bounded FinderSelectionReader never block >1s
+            let tStart = Date()
+            _ = FinderSelectionReader.readSelectionSync(timeout: 0.15)
+            try check(Date().timeIntervalSince(tStart) < 1.0, "FinderSelectionReader timeout safety exceeded")
+            try check(LookSettings.default.themeId == "rose-gold", "default Rose Gold palette active")
+        }
+
+        await runTest("ModuleManager async download, nested install, progress transition & SHA mismatch") {
+            let modWork = dir.appendingPathComponent("mod-test", isDirectory: true)
+            let modelsDir = modWork.appendingPathComponent("models", isDirectory: true)
+            let toolsDir = modWork.appendingPathComponent("tools", isDirectory: true)
+            let payloadSrc = modWork.appendingPathComponent("payload-src", isDirectory: true)
+            try FileManager.default.createDirectory(at: payloadSrc.appendingPathComponent("nested-bin"), withIntermediateDirectories: true)
+
+            // Build nested tar.gz payload for oxipngOptimizer
+            let oxiSrc = payloadSrc.appendingPathComponent("nested-bin/oxipng")
+            try Data("#!/bin/sh\necho oxipng-mock\n".utf8).write(to: oxiSrc)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oxiSrc.path)
+            let tarOut = modWork.appendingPathComponent("oxipng.tar.gz")
+            let tarProc = Process()
+            tarProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            tarProc.arguments = ["-czf", tarOut.path, "-C", payloadSrc.path, "nested-bin"]
+            try tarProc.run()
+            tarProc.waitUntilExit()
+            try check(tarProc.terminationStatus == 0, "tar build fixture failed")
+
+            // Build nested zip payload for ffmpegMedia
+            let zipSrcDir = modWork.appendingPathComponent("zip-src", isDirectory: true)
+            try FileManager.default.createDirectory(at: zipSrcDir, withIntermediateDirectories: true)
+            let ffSrc = zipSrcDir.appendingPathComponent("ffmpeg")
+            try Data("#!/bin/sh\necho ffmpeg-mock\n".utf8).write(to: ffSrc)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ffSrc.path)
+            let zipOut = modWork.appendingPathComponent("ffmpeg.zip")
+            let dittoProc = Process()
+            dittoProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            dittoProc.arguments = ["-c", "-k", "--keepParent", ffSrc.path, zipOut.path]
+            try dittoProc.run()
+            dittoProc.waitUntilExit()
+            try check(dittoProc.terminationStatus == 0, "ditto build fixture failed")
+
+            MockModuleURLProtocol.payloads = [
+                ModuleCatalog.spec(.oxipngOptimizer).requiredArtifacts[0].url: try Data(contentsOf: tarOut),
+                ModuleCatalog.spec(.ffmpegMedia).requiredArtifacts[0].url: try Data(contentsOf: zipOut),
+                ModuleCatalog.spec(.whisperTranscribe).requiredArtifacts[0].url: Data("bad-checksum-bytes".utf8),
+            ]
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [MockModuleURLProtocol.self]
+            let mgr = await MainActor.run {
+                ModuleManager(modelsDir: modelsDir, toolsDir: toolsDir, sessionConfiguration: cfg)
+            }
+
+            // 1. tar.gz download -> MUST finish as .downloaded (NOT stuck at Downloading 100%)
+            let okTar = await mgr.download(.oxipngOptimizer)
+            try check(okTar, "oxipng download should succeed")
+            try await Task.sleep(nanoseconds: 60_000_000) // Verify no late MainActor progress Task overwrites .downloaded!
+            let stateAfterTar = await MainActor.run { mgr.states[.oxipngOptimizer] }
+            if case .downloaded(let bytes) = stateAfterTar {
+                try check(bytes > 0, "installed module byte size > 0")
+            } else {
+                try check(false, "expected .downloaded after tar install, got \(String(describing: stateAfterTar))")
+            }
+            let installedOxi = toolsDir.appendingPathComponent("\(ModuleId.oxipngOptimizer.rawValue)/oxipng")
+            try check(FileManager.default.isExecutableFile(atPath: installedOxi.path), "oxipng binary installed & executable")
+
+            await MainActor.run { mgr.remove(.oxipngOptimizer) }
+            try check(!FileManager.default.fileExists(atPath: installedOxi.path), "remove() deletes local binary cleanly")
+
+            // 2. zip download -> MUST finish as .downloaded
+            let okZip = await mgr.download(.ffmpegMedia)
+            try check(okZip, "ffmpeg zip download should succeed")
+            try await Task.sleep(nanoseconds: 60_000_000)
+            let stateAfterZip = await MainActor.run { mgr.states[.ffmpegMedia] }
+            if case .downloaded = stateAfterZip {
+                // ok
+            } else {
+                try check(false, "expected .downloaded after zip install, got \(String(describing: stateAfterZip))")
+            }
+
+            // 3. SHA-256 mismatch -> MUST transition to .error, never stuck at Downloading 100%
+            let okBad = await mgr.download(.whisperTranscribe)
+            try check(!okBad, "corrupt SHA-256 download must return false")
+            let errState = await MainActor.run { mgr.states[.whisperTranscribe] }
+            if case .error(let msg) = errState {
+                try check(msg.contains("SHA-256"), "expected SHA-256 mismatch error, got \(msg)")
+            } else {
+                try check(false, "expected .error on corrupt SHA-256, got \(String(describing: errState))")
+            }
+
+            // 4. Upscale Photo 2x/4x resolves upscale-photo.mlmodelc WITHOUT requiring upscaleFastFaces (upscale.mlmodelc)
+            let photoModelDir = modelsDir.appendingPathComponent("upscale-photo.mlmodelc", isDirectory: true)
+            try FileManager.default.createDirectory(at: photoModelDir, withIntermediateDirectories: true)
+            try Data("dummy-coreml".utf8).write(to: photoModelDir.appendingPathComponent("coremldata.bin"))
+            let resolved2x = UpscaleColorizeEngine.resolveUpscaleModelURL(target: "up-2x", modelsDir: modelsDir)
+            try check(resolved2x?.lastPathComponent == "upscale-photo.mlmodelc", "up-2x should resolve upscale-photo.mlmodelc without Plain pack")
+            let resolved4x = UpscaleColorizeEngine.resolveUpscaleModelURL(target: "up-4x", modelsDir: modelsDir)
+            try check(resolved4x?.lastPathComponent == "upscale-photo.mlmodelc", "up-4x should resolve upscale-photo.mlmodelc without Plain pack")
+            let resolvedPlainFallback = UpscaleColorizeEngine.resolveUpscaleModelURL(target: "up-plain-2x", modelsDir: modelsDir)
+            try check(resolvedPlainFallback?.lastPathComponent == "upscale-photo.mlmodelc", "up-plain-2x falls back to upscale-photo.mlmodelc when installed")
+        }
+
+        await runTest("Video AI Upscale ring, aspect fitting, streaming H.264 render & cancellation") {
+            let vTools = RingLayout.baseRings[.videoTools]!
+            try check(vTools.items.contains(where: { $0.id == "video-upscale-nav" && $0.nav == .videoUpscale }), "video-tools exposes Upscale AI nav")
+            let vUp = RingLayout.baseRings[.videoUpscale]!
+            let expectedTargets: Set<String> = ["vup-turbo-1080p", "vup-turbo-4k", "vup-1080p", "vup-2k", "vup-4k", "vup-clean", "vup-clean-1080p", "vup-fast"]
+            try check(expectedTargets.isSubset(of: Set(vUp.items.map(\.id))), "video-upscale ring contains all targets")
+
+            // Back slice aligns with video-upscale-nav on video-tools
+            let enterIdx = vTools.items.firstIndex(where: { $0.nav == .videoUpscale })!
+            let backIdx = vUp.items.firstIndex(where: { $0.nav == .videoTools })!
+            var angleDiff = abs(vTools.angle(at: enterIdx) - vUp.angle(at: backIdx)).truncatingRemainder(dividingBy: 2 * .pi)
+            if angleDiff > .pi { angleDiff = 2 * .pi - angleDiff }
+            try check(angleDiff < 0.01, "videoUpscale Back slice misaligned with videoTools nav")
+
+            // Aspect-preserving output sizes (even dims, 16:9 snap, portrait, 4:3)
+            let p1080 = VideoUpscaleEngine.profile(for: "vup-1080p")!
+            let p2k = VideoUpscaleEngine.profile(for: "vup-2k")!
+            let p4k = VideoUpscaleEngine.profile(for: "vup-4k")!
+            let s1080 = VideoUpscaleEngine.fittedVideoSize(orientedWidth: 854, orientedHeight: 480, profile: p1080)
+            let s2k = VideoUpscaleEngine.fittedVideoSize(orientedWidth: 854, orientedHeight: 480, profile: p2k)
+            let s4k = VideoUpscaleEngine.fittedVideoSize(orientedWidth: 854, orientedHeight: 480, profile: p4k)
+            let sport = VideoUpscaleEngine.fittedVideoSize(orientedWidth: 480, orientedHeight: 854, profile: p1080)
+            let s43 = VideoUpscaleEngine.fittedVideoSize(orientedWidth: 640, orientedHeight: 480, profile: p1080)
+            try check(s1080 == (1920, 1080), "480p -> 1080p got \(s1080)")
+            try check(s2k == (2560, 1440), "480p -> 2K got \(s2k)")
+            try check(s4k == (3840, 2160), "480p -> 4K got \(s4k)")
+            try check(sport == (1080, 1920), "portrait 480p -> portrait 1080p got \(sport)")
+            try check(s43 == (1440, 1080), "4:3 640x480 -> 1440x1080 got \(s43)")
+
+            // Module resolution: empty dir vs upscale-photo installed
+            let emptyModels = dir.appendingPathComponent("empty-vmodels", isDirectory: true)
+            let fullModels = dir.appendingPathComponent("pro-vmodels", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyModels, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fullModels.appendingPathComponent("upscale-photo.mlmodelc"), withIntermediateDirectories: true)
+            try Data("m".utf8).write(to: fullModels.appendingPathComponent("upscale-photo.mlmodelc/coremldata.bin"))
+            try check(VideoUpscaleEngine.requiredModule(for: "vup-clean", modelsDir: emptyModels) == nil, "Clean Grain needs 0 MB extra")
+            try check(VideoUpscaleEngine.requiredModule(for: "vup-turbo-1080p", modelsDir: emptyModels) == nil, "Fast 1080 needs 0 MB extra")
+            try check(VideoUpscaleEngine.requiredModule(for: "vup-turbo-4k", modelsDir: emptyModels) == nil, "Fast 4K needs 0 MB extra")
+            try check(VideoUpscaleEngine.requiredModule(for: "vup-4k", modelsDir: emptyModels) == .upscaleProColorize, "4K prompts for Pro pack when absent")
+            try check(VideoUpscaleEngine.requiredModule(for: "vup-4k", modelsDir: fullModels) == nil, "4K ready with Pro pack only")
+
+            // Synthesize real 64x64 6-frame H.264 MP4 (white top half, noisy dark bottom half) -> run Clean Grain & check upright orientation
+            let vidSrc = dir.appendingPathComponent("grainy.mp4")
+            let writer = try AVAssetWriter(outputURL: vidSrc, fileType: .mp4)
+            let wSettings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64]
+            let wInput = AVAssetWriterInput(mediaType: .video, outputSettings: wSettings)
+            let wAdaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: wInput,
+                sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 64, kCVPixelBufferHeightKey as String: 64]
+            )
+            writer.add(wInput)
+            writer.startWriting()
+            writer.startSession(atSourceTime: .zero)
+            for f in 0..<6 {
+                while !wInput.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 5_000_000) }
+                var pb: CVPixelBuffer?
+                CVPixelBufferPoolCreatePixelBuffer(nil, wAdaptor.pixelBufferPool!, &pb)
+                let buf = pb!
+                CVPixelBufferLockBaseAddress(buf, [])
+                let ptr = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+                let bpr = CVPixelBufferGetBytesPerRow(buf)
+                for y in 0..<64 {
+                    for x in 0..<64 {
+                        let i = y * bpr + x * 4
+                        let luma: UInt8 = y < 32 ? 235 : UInt8((x * 3 + y * 5 + f) % 45)
+                        ptr[i] = luma; ptr[i + 1] = luma; ptr[i + 2] = luma; ptr[i + 3] = 255
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(buf, [])
+                wAdaptor.append(buf, withPresentationTime: CMTime(value: CMTimeValue(f), timescale: 30))
+            }
+            wInput.markAsFinished()
+            await writer.finishWriting()
+            try check(writer.status == .completed, "synthetic MP4 writer failed")
+
+            let modMgr = await MainActor.run { ModuleManager(modelsDir: emptyModels, toolsDir: dir.appendingPathComponent("empty-vtools")) }
+            let cleanOutDir = dir.appendingPathComponent("vout", isDirectory: true)
+            try FileManager.default.createDirectory(at: cleanOutDir, withIntermediateDirectories: true)
+            final class Counter: @unchecked Sendable {
+                let lock = NSLock()
+                var count = 0
+                func bump() { lock.lock(); count += 1; lock.unlock() }
+            }
+            let tickCounter = Counter()
+            let cleanItem = try VideoUpscaleEngine.run(
+                input: vidSrc,
+                target: "vup-clean",
+                outDir: cleanOutDir,
+                ffmpegPath: nil,
+                moduleManager: modMgr,
+                onProgress: { _, _ in tickCounter.bump() }
+            )
+            try check(FileManager.default.fileExists(atPath: cleanItem.path), "cleaned MP4 exists")
+            try check(tickCounter.count == 6, "expected 6 frame ticks, got \(tickCounter.count)")
+
+            // Decode first frame of cleaned MP4 to verify orientation isn't inverted (top remains brighter than bottom)
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: cleanItem.path)))
+            gen.appliesPreferredTrackTransform = true
+            let thumbCG = try gen.copyCGImage(at: .zero, actualTime: nil)
+            let (_, th, thumbRGBA) = ImageEngine.extractRGBA8(thumbCG)!
+            let topLuma = Int(thumbRGBA[(th / 4 * thumbCG.width + thumbCG.width / 2) * 4])
+            let botLuma = Int(thumbRGBA[((th * 3 / 4) * thumbCG.width + thumbCG.width / 2) * 4])
+            try check(topLuma > botLuma + 80, "video Y-orientation inverted! top=\(topLuma) bottom=\(botLuma)")
+
+            // Fast Metal GPU 1080p upscale (vup-turbo-1080p): scales 64x64 -> 1080x1080 cleanly via zero-CPU-copy Metal path
+            let turboItem = try VideoUpscaleEngine.run(
+                input: vidSrc,
+                target: "vup-turbo-1080p",
+                outDir: cleanOutDir,
+                ffmpegPath: nil,
+                moduleManager: modMgr,
+                onProgress: { _, _ in }
+            )
+            try check(FileManager.default.fileExists(atPath: turboItem.path), "turbo 1080p MP4 exists")
+            let turboAsset = AVURLAsset(url: URL(fileURLWithPath: turboItem.path))
+            let turboTrack = try await turboAsset.loadTracks(withMediaType: .video).first!
+            let turboSize = try await turboTrack.load(.naturalSize)
+            try check(Int(turboSize.width) == 1080 && Int(turboSize.height) == 1080, "expected 1080x1080 fast upscale, got \(turboSize)")
+
+            // Pre-cancelled run throws CancellationError and leaves no partial files
+            var cancelThrew = false
+            do {
+                _ = try VideoUpscaleEngine.run(
+                    input: vidSrc,
+                    target: "vup-clean",
+                    outDir: cleanOutDir,
+                    ffmpegPath: nil,
+                    moduleManager: modMgr,
+                    isCancelled: { true },
+                    onProgress: { _, _ in }
+                )
+            } catch is CancellationError {
+                cancelThrew = true
+            }
+            try check(cancelThrew, "pre-cancelled VideoUpscaleEngine should throw CancellationError")
+            let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: cleanOutDir.path)) ?? []
+            try check(!leftovers.contains(where: { $0.hasPrefix(".sazzle-vup-") }), "temp partial mp4 must be deleted on cancel")
+        }
+
+        print("\nALL \(passed) VERIFICATION SUITES PASSED")
+    }
+}
