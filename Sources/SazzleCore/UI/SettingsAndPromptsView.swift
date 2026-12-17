@@ -217,6 +217,41 @@ public struct SettingsAndModulesView: View {
         })
     }
 
+    private var dragShortcutControls: some View {
+        let store = vm.settingsStore
+        let shortcut = store.stored.dragShortcut
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                ForEach(DragShortcut.flags, id: \.0) { title, flag in
+                    Toggle(title, isOn: Binding(get: { shortcut.modifiers & flag.rawValue != 0 }, set: { on in
+                        var value = store.stored.dragShortcut
+                        if on { value.modifiers |= flag.rawValue } else { value.modifiers &= ~flag.rawValue }
+                        if value.modifiers == 0 && value.key != 48 { return }
+                        store.stored.dragShortcut = value
+                        store.saveSettings()
+                    }))
+                    .toggleStyle(.button)
+                }
+            }
+            Picker("Additional key", selection: Binding(get: { shortcut.key }, set: { key in
+                if shortcut.modifiers == 0 && key != 48 {
+                    store.stored.dragShortcut.modifiers = NSEvent.ModifierFlags.control.rawValue
+                }
+                store.stored.dragShortcut.key = key
+                store.saveSettings()
+            })) {
+                Text("None").tag(UInt16?.none)
+                ForEach(DragShortcut.keys, id: \.1) { name, code in
+                    Text(name).tag(Optional(code))
+                }
+            }
+            .fixedSize()
+            Text("Combine modifiers with a key. For { or }, use Shift with [ or ]. Finder shortcuts may also run.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .controlSize(.small).padding(.bottom, 10)
+    }
+
     private var generalPane: some View {
         VStack(spacing: 14) {
             VorssaintSectionCard {
@@ -234,19 +269,20 @@ public struct SettingsAndModulesView: View {
                     if vm.settingsStore.stored.summonOnDrag {
                         rowDivider
                         toggleRow(icon: "control", tint: SazzlePalette.creamGold,
-                                  title: "Require Control-drag",
-                                  subtitle: "Hold ⌃ while dragging to reveal the orb. Release it once the orb appears.",
+                                  title: "Require a drag shortcut",
+                                  subtitle: "Hold the shortcut while dragging, then release when the orb appears.",
                                   isOn: preference(\.requireControlDrag))
+                        if vm.settingsStore.stored.requireControlDrag { dragShortcutControls }
                     }
                     rowDivider
                     toggleRow(icon: "speaker.wave.1", tint: SazzlePalette.blush, title: "Hover sounds",
                               subtitle: "Play a soft tick when entering a wheel tile.", isOn: preference(\.hoverSounds))
                     rowDivider
                     toggleRow(icon: "hand.tap", tint: SazzlePalette.rosePink, title: "Hover haptics",
-                              subtitle: "Feel each tile on a supported trackpad.", isOn: preference(\.hoverHaptics))
+                              subtitle: "Feel a distinct step as you change tiles on a supported trackpad.", isOn: preference(\.hoverHaptics))
                     rowDivider
-                    toggleRow(icon: "bell", tint: SazzlePalette.creamGold, title: "Conversion sounds",
-                              subtitle: "Play a cue at start, completion or failure, once per batch.", isOn: preference(\.conversionSounds))
+                    toggleRow(icon: "bell", tint: SazzlePalette.creamGold, title: "Completion sound",
+                              subtitle: "Play a brief chime after a successful conversion or batch.", isOn: preference(\.conversionSounds))
                     rowDivider
                     toggleRow(
                         icon: "pin",

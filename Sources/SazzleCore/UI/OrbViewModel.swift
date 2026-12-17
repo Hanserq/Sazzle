@@ -48,15 +48,21 @@ public final class OrbViewModel: ObservableObject {
             let settings = settingsStore.stored
             guard settings.hoverSounds || settings.hoverHaptics else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            guard now - lastFeedback >= 0.07 else { return }
+            guard now - lastFeedback >= 0.035 else { return }
             lastFeedback = now
             if settings.hoverSounds { playCue("Tink", volume: 0.12) }
             if settings.hoverHaptics {
-                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
             }
         }
     }
     private var lastFeedback: TimeInterval = 0
+    private lazy var completionCue: NSSound? = {
+        guard let url = Bundle.main.url(forResource: "Complete", withExtension: "wav"),
+              let sound = NSSound(contentsOf: url, byReference: false) else { return nil }
+        sound.volume = 0.45
+        return sound
+    }()
     private func playCue(_ name: String, volume: Float = 0.3) {
         guard let sound = NSSound(named: NSSound.Name(name)), !sound.isPlaying else { return }
         sound.volume = volume
@@ -627,7 +633,6 @@ public final class OrbViewModel: ObservableObject {
             }
 
             guard !cancelToken.isCancelled, !Task.isCancelled else { return }
-            if settingsStore.stored.conversionSounds { playCue("Pop") }
             let opts = settingsStore.conversionOptions(preset: preset)
             let isVideoUpscale = VideoUpscaleEngine.videoUpscaleTargets.contains(target)
             setStatus(CoreStatus(title: "Working", hint: isVideoUpscale ? "Preparing video…" : (paths.count == 1 ? URL(fileURLWithPath: paths[0]).lastPathComponent : "\(paths.count) files"), tone: .busy, progress: 0.04))
@@ -694,8 +699,8 @@ public final class OrbViewModel: ObservableObject {
                 onRefreshMenu?()
             }
 
-            if settingsStore.stored.conversionSounds {
-                playCue(result.errors.isEmpty ? "Glass" : "Basso")
+            if settingsStore.stored.conversionSounds && result.errors.isEmpty && !result.outputs.isEmpty {
+                completionCue?.play()
             }
             if !result.errors.isEmpty && result.outputs.isEmpty {
                 setStatus(CoreStatus(title: "Failed", hint: result.errors[0], tone: .error, outputs: []), clearAfter: 5.0)

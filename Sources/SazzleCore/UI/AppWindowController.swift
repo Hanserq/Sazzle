@@ -1283,7 +1283,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                     }
                     return
                 }
-                if self.vm.settingsStore.stored.requireControlDrag && !event.modifierFlags.contains(.control) {
+                if self.vm.settingsStore.stored.requireControlDrag && !self.vm.settingsStore.stored.dragShortcut.matches(event.modifierFlags) {
                     self.dragTrackOrigin = nil
                     return
                 }

@@ -47,6 +47,29 @@ public struct ConversionOptions: Equatable {
     public static let `default` = ConversionOptions(resize: .original, quality: 90)
 }
 
+public struct DragShortcut: Codable, Equatable {
+    public var modifiers: UInt = NSEvent.ModifierFlags.control.rawValue
+    public var key: UInt16?
+    public init() {}
+
+    static let flags: [(String, NSEvent.ModifierFlags)] = [
+        ("⌃ Control", .control), ("⌥ Option", .option), ("⇧ Shift", .shift), ("⌘ Command", .command), ("fn", .function)
+    ]
+    static let keys: [(String, UInt16)] = [
+        ("Tab",48), ("Space",49), (",",43), (".",47), ("[",33), ("]",30), (";",41),
+        ("'",39), ("/",44), ("−",27), ("=",24), ("`",50), ("\\",42),
+        ("←",123), ("→",124), ("↑",126), ("↓",125)
+    ] + zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", [0,11,8,2,14,3,5,4,34,38,40,37,46,45,31,35,12,15,1,17,32,9,13,7,16,6])
+        .map { (String($0.0), UInt16($0.1)) }
+
+    func matches(_ flags: NSEvent.ModifierFlags) -> Bool {
+        let required = NSEvent.ModifierFlags(rawValue: modifiers)
+        guard flags.isSuperset(of: required) else { return false }
+        guard let key else { return !required.isEmpty }
+        return CGEventSource.keyState(.combinedSessionState, key: key)
+    }
+}
+
 public struct StoredSettings: Codable, Equatable {
     public var resizeId: String
     public var qualityId: String
@@ -54,7 +77,8 @@ public struct StoredSettings: Codable, Equatable {
     public var showInDock: Bool
     public var keepOrbVisible: Bool
     public var summonOnDrag: Bool
-    public var requireControlDrag = false
+    public var dragShortcut = DragShortcut()
+    public var requireControlDrag = false // Existing preferences use this key to enable the shortcut.
     public var hoverSounds = false
     public var hoverHaptics = false
     public var conversionSounds = false
@@ -99,6 +123,7 @@ public struct StoredSettings: Codable, Equatable {
         conversionSounds = try c.decodeIfPresent(Bool.self, forKey: .conversionSounds) ?? false
         hoverHaptics = try c.decodeIfPresent(Bool.self, forKey: .hoverHaptics) ?? false
         hoverSounds = try c.decodeIfPresent(Bool.self, forKey: .hoverSounds) ?? false
+        dragShortcut = try c.decodeIfPresent(DragShortcut.self, forKey: .dragShortcut) ?? DragShortcut()
         requireControlDrag = try c.decodeIfPresent(Bool.self, forKey: .requireControlDrag) ?? false
         look = try c.decodeIfPresent(LookSettings.self, forKey: .look) ?? .default
     }

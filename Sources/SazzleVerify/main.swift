@@ -129,8 +129,30 @@ struct SazzleVerifyRunner {
             try check(size.width == 20 && size.height == 40, "swapped dimensions")
             edits.adjust.contrast = 25
             edits.adjust.warmth = 30
+            edits.adjust.exposure = -15
+            edits.adjust.highlights = -25
+            edits.adjust.shadows = 40
+            edits.adjust.vibrance = 30
             let rendered = PhotoEditorEngine.render(cg, edits: edits)
             try check(rendered.width == 20 && rendered.height == 40, "rendered dimensions")
+        }
+
+        await runTest("Free crop drawing, moving, edge handles and rotation") {
+            let canvas = CGSize(width: 400, height: 200)
+            let crop = EditorCrop.full.dragged(from: CGPoint(x: 300, y: 150), to: CGPoint(x: 100, y: 50), in: canvas)
+            try check(crop.rect(in: canvas) == CGRect(x: 100, y: 50, width: 200, height: 100), "draw in reverse")
+            let moved = crop.dragged(from: CGPoint(x: 200, y: 100), to: CGPoint(x: 700, y: -100), in: canvas)
+            try check(moved.rect(in: canvas) == CGRect(x: 200, y: 0, width: 200, height: 100), "move clamps inside photo")
+            let edge = crop.dragged(from: CGPoint(x: 100, y: 100), to: CGPoint(x: -80, y: 40), in: canvas)
+            try check(edge.rect(in: canvas) == CGRect(x: 0, y: 50, width: 300, height: 100), "left edge changes width only")
+            let corner = crop.dragged(from: CGPoint(x: 300, y: 150), to: CGPoint(x: 450, y: 210), in: canvas)
+            var edits = EditorEdits.identity
+            edits.crop = corner
+            edits = PhotoEditorEngine.turn(edits, clockwise: true)
+            let size = PhotoEditorEngine.outputSize(originalWidth: 4000, originalHeight: 2000, edits: edits)
+            try check(size.width == 1500 && size.height == 3000, "full resolution after crop and turn")
+            let rendered = PhotoEditorEngine.render(makeTestImage(width: 400, height: 200), edits: edits)
+            try check(rendered.width == 150 && rendered.height == 300, "cropped output matches dimensions")
         }
 
         await runTest("PDF merge, numbers, watermark, rotate, split, compress, arrange") {
@@ -407,6 +429,9 @@ struct SazzleVerifyRunner {
             try check(stopped.outputs.isEmpty && stopped.errors.isEmpty, "cancel before first file")
             var old = try JSONDecoder().decode(StoredSettings.self, from: Data("{}".utf8))
             try check(!old.requireControlDrag && !old.hoverSounds && !old.hoverHaptics && !old.conversionSounds, "existing preferences stay quiet")
+            try check(old.dragShortcut.key == nil && old.dragShortcut.modifiers != 0, "migrated Control shortcut")
+            old.dragShortcut.key = 14
+            old.dragShortcut.modifiers = 1 << 20
             old.requireControlDrag = true
             old.hoverSounds = true
             old.hoverHaptics = true

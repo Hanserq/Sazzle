@@ -8,6 +8,37 @@ public struct EditorCrop: Equatable, Codable {
     public var width: Double
     public var height: Double
 
+    public func rect(in size: CGSize) -> CGRect {
+        CGRect(x: x * size.width, y: y * size.height, width: width * size.width, height: height * size.height)
+    }
+
+    // Resolve handles against the original frame so they never switch mid-drag.
+    public func dragged(from start: CGPoint, to end: CGPoint, in size: CGSize) -> EditorCrop {
+        guard size.width > 0, size.height > 0 else { return self }
+        let r = rect(in: size)
+        let hitX = min(12, r.width / 3), hitY = min(12, r.height / 3)
+        let left = abs(start.x - r.minX) <= hitX, right = abs(start.x - r.maxX) <= hitX
+        let top = abs(start.y - r.minY) <= hitY, bottom = abs(start.y - r.maxY) <= hitY
+        func clamp(_ x: CGFloat, _ hi: CGFloat) -> CGFloat { max(0, min(x, hi)) }
+        var box = r
+        if r.insetBy(dx: -hitX, dy: -hitY).contains(start) && (left || right || top || bottom) {
+            let minW = min(22, r.width), minH = min(22, r.height)
+            if left { box.origin.x = clamp(end.x, r.maxX - minW); box.size.width = r.maxX - box.minX }
+            if right { box.size.width = max(minW, clamp(end.x - r.minX, size.width - r.minX)) }
+            if top { box.origin.y = clamp(end.y, r.maxY - minH); box.size.height = r.maxY - box.minY }
+            if bottom { box.size.height = max(minH, clamp(end.y - r.minY, size.height - r.minY)) }
+        } else if self != .full && r.contains(start) {
+            box.origin.x = clamp(r.minX + end.x - start.x, size.width - r.width)
+            box.origin.y = clamp(r.minY + end.y - start.y, size.height - r.height)
+        } else {
+            let x = clamp(end.x, size.width), y = clamp(end.y, size.height)
+            guard abs(x - start.x) >= 12, abs(y - start.y) >= 12 else { return self }
+            box = CGRect(x: min(start.x, x), y: min(start.y, y), width: abs(x - start.x), height: abs(y - start.y))
+        }
+        return EditorCrop(x: box.minX / size.width, y: box.minY / size.height,
+                          width: box.width / size.width, height: box.height / size.height)
+    }
+
     public static let full = EditorCrop(x: 0, y: 0, width: 1, height: 1)
 }
 
@@ -16,6 +47,11 @@ public struct EditorAdjust: Equatable, Codable {
     public var contrast: Double   // -100..100
     public var saturation: Double // -100..100
     public var warmth: Double     // -100..100
+
+    public var exposure = 0.0
+    public var highlights = 0.0
+    public var shadows = 0.0
+    public var vibrance = 0.0
 
     public static let none = EditorAdjust(brightness: 0, contrast: 0, saturation: 0, warmth: 0)
 }
@@ -135,6 +171,19 @@ public enum PhotoEditorEngine {
         if a == .none { return img }
 
         var ci = CIImage(cgImage: img)
+
+        if a.exposure != 0 {
+            ci = ci.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: a.exposure / 50])
+        }
+        if a.highlights != 0 || a.shadows != 0 {
+            ci = ci.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                "inputHighlightAmount": 1 + a.highlights / 100,
+                "inputShadowAmount": a.shadows / 100
+            ])
+        }
+        if a.vibrance != 0 {
+            ci = ci.applyingFilter("CIVibrance", parameters: ["inputAmount": a.vibrance / 100])
+        }
 
         // Brightness, Contrast, Saturation
         if let color = CIFilter(name: "CIColorControls") {
