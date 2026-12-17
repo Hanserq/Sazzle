@@ -25,6 +25,7 @@ public struct PhotoEditorView: View {
         URL(fileURLWithPath: path).lastPathComponent
     }
 
+    @State private var viewport = PhotoViewport()
     @State private var choosing = false
     @State private var axisTravel = CGSize.zero
     @State private var browseTravel: CGFloat = 0
@@ -113,6 +114,12 @@ public struct PhotoEditorView: View {
             }
             .frame(height: 48)
             .overlay(EditorDragRegion())
+            if viewport.scale > 1 {
+                Button { viewport = PhotoViewport() } label: {
+                    Label("Fit · \(Int(viewport.scale * 100))%", systemImage: "arrow.down.right.and.arrow.up.left")
+                        .monospacedDigit().foregroundStyle(mint)
+                }.help("Reset preview zoom")
+            }
             Button { undo() } label: { Image(systemName: "arrow.uturn.backward") }
                 .disabled(undoStack.isEmpty).help("Undo").keyboardShortcut("z")
             Button { redo() } label: { Image(systemName: "arrow.uturn.forward") }
@@ -212,37 +219,42 @@ public struct PhotoEditorView: View {
     @State private var loadTask: Task<Void, Never>?
 
     private var adjustmentHUD: some View {
-        let range = choosing ? max(0, selected - 2)...min(Self.controls.count - 1, selected + 2) : selected...selected
-        return VStack(spacing: 2) {
-            ForEach(Array(range), id: \.self) { index in
+        let position = CGFloat(selected) + (reduceMotion ? 0 : verticalTravel / 36)
+        let value = edits.adjust[keyPath: Self.controls[selected].1]
+        return ZStack {
+            RoundedRectangle(cornerRadius: 10).fill(mint.opacity(choosing ? 0.14 : 0))
+                .frame(height: 34).padding(.horizontal, 5)
+            ForEach(Self.controls.indices, id: \.self) { index in
                 let (name, key) = Self.controls[index]
-                let value = Int(edits.adjust[keyPath: key].rounded())
+                let amount = Int(edits.adjust[keyPath: key].rounded())
+                let distance = CGFloat(index) - position
+                let focus = max(0, 1 - abs(distance))
                 HStack {
                     Text(name)
                     Spacer()
-                    Text(value > 0 ? "+\(value)" : "\(value)").monospacedDigit()
+                    Text(amount > 0 ? "+\(amount)" : "\(amount)").monospacedDigit()
                 }
-                .font(.system(size: 13, weight: index == selected ? .semibold : .regular))
-                .foregroundStyle(index == selected ? mint : .white.opacity(0.72))
-                .padding(.horizontal, 12).frame(height: 30)
-                .background(index == selected && choosing ? mint.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 9))
-                .transition(.opacity)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(index == selected ? mint : .white)
+                .padding(.horizontal, 18)
+                .scaleEffect(0.91 + 0.09 * focus)
+                .opacity(choosing ? max(0, 1 - abs(distance) * 0.32) : (index == selected ? 1 : 0))
+                .offset(y: distance * 36)
+                .accessibilityHidden(index != selected)
             }
-            if !choosing {
-                let value = edits.adjust[keyPath: Self.controls[selected].1]
-                ZStack {
-                    Capsule().fill(.white.opacity(0.25))
-                    Capsule().fill(mint).frame(width: abs(value) * 0.8).offset(x: value * 0.4)
-                    Circle().fill(.white).frame(width: 4, height: 4)
-                }.frame(width: 160, height: 2).padding(.bottom, 7)
-            }
+            ZStack {
+                Capsule().fill(.white.opacity(0.25))
+                Capsule().fill(mint).frame(width: abs(value) * 0.8).offset(x: value * 0.4)
+                Circle().fill(.white).frame(width: 4, height: 4)
+            }.frame(width: 160, height: 2).offset(y: 15).opacity(choosing ? 0 : 1)
         }
-        .padding(5).frame(width: 200)
-        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.white.opacity(0.14)))
+        .frame(width: 204, height: choosing ? 180 : 48)
+        .mask(LinearGradient(colors: [.clear, .white, .white, .clear], startPoint: .top, endPoint: .bottom)
+            .scaleEffect(x: 1, y: choosing ? 1.15 : 1.8))
+        .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 17))
+        .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(.white.opacity(0.14)))
         .shadow(color: .black.opacity(0.22), radius: 10, y: 3)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: selected)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: choosing)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: choosing)
     }
 
     private func tune(dx: CGFloat, dy: CGFloat, width: CGFloat) {
@@ -256,13 +268,11 @@ public struct PhotoEditorView: View {
                 axisTravel.height += dy
                 guard choosing || abs(axisTravel.height) >= 5 else { return }
                 choosing = true
-                verticalTravel -= axisTravel.height
+                let raw = CGFloat(selected) * 36 + verticalTravel - axisTravel.height
+                let position = min(CGFloat(Self.controls.count - 1) * 36, max(0, raw))
                 axisTravel.height = 0
-                let steps = Int(verticalTravel / 32)
-                if steps != 0 {
-                    verticalTravel -= Double(steps * 32)
-                    selected = min(Self.controls.count - 1, max(0, selected + steps))
-                }
+                selected = Int((position / 36).rounded())
+                verticalTravel = position - CGFloat(selected) * 36
             } else if abs(dx) > abs(dy) * 1.35 {
                 axisTravel.height = 0
                 axisTravel.width += dx
@@ -326,12 +336,13 @@ public struct PhotoEditorView: View {
     private func photo(_ image: NSImage) -> some View {
         GeometryReader { proxy in
             let scale = min(proxy.size.width / image.size.width, proxy.size.height / image.size.height)
-            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            let fitted = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            let size = CGSize(width: fitted.width * viewport.scale, height: fitted.height * viewport.scale)
             ZStack {
                 Image(nsImage: image).resizable().interpolation(.high)
                 if activeTab == 2 && !comparingOriginal { cropOverlay(size) }
                 TuneScrollView(
-                    change: { dx, dy in tune(dx: dx, dy: dy, width: size.width) },
+                    change: { dx, dy in tune(dx: dx, dy: dy, width: fitted.width) },
                     crop: { start, point in
                         guard activeTab == 2 else { return }
                         if gestureStart == nil { gestureStart = edits }
@@ -339,13 +350,25 @@ public struct PhotoEditorView: View {
                         let changed = crop.dragged(from: start, to: point, in: size)
                         edits.crop = changed == .full ? nil : changed
                     },
-                    magnify: magnify, turn: turn,
+                    magnify: { delta, point, option in
+                        if activeTab < 2 || option {
+                            viewport.zoom(by: 1 + delta, at: point, fitted: fitted, canvas: proxy.size)
+                        } else { magnify(delta) }
+                    },
+                    pan: { delta in
+                        guard viewport.scale > 1 else { return false }
+                        viewport.pan(by: delta, fitted: fitted, canvas: proxy.size)
+                        return true
+                    },
+                    turn: turn,
                     reset: {
                         if activeTab == 0 { mutate { $0.adjust[keyPath: Self.controls[selected].1] = 0 } }
                     },
                     end: finishGesture)
             }
             .frame(width: size.width, height: size.height)
+            .position(x: proxy.size.width / 2 + viewport.offset.width, y: proxy.size.height / 2 + viewport.offset.height)
+            .onChange(of: fitted) { _, fit in viewport.pan(by: .zero, fitted: fit, canvas: proxy.size) }
             .overlay(alignment: .bottom) {
                 Group {
                     if comparingOriginal {
@@ -361,7 +384,6 @@ public struct PhotoEditorView: View {
                 }
                 .padding(.bottom, 18).allowsHitTesting(false)
             }
-            .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }
         .padding(activeTab == 2 ? 10 : 0)
     }
@@ -438,6 +460,7 @@ public struct PhotoEditorView: View {
         redoStack = []
         loadError = nil
         selected = 0
+        viewport = PhotoViewport()
         gestureStart = nil
         let url = URL(fileURLWithPath: path)
         loadTask = Task { @MainActor in
@@ -515,7 +538,7 @@ private extension Text {
     }
 }
 
-private struct EditorDragRegion: NSViewRepresentable {
+struct EditorDragRegion: NSViewRepresentable {
     final class Handle: NSView {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
@@ -552,7 +575,8 @@ private struct LookThumbnail: View {
 private struct TuneScrollView: NSViewRepresentable {
     var change: (CGFloat, CGFloat) -> Void
     var crop: (CGPoint, CGPoint) -> Void
-    var magnify: (CGFloat) -> Void
+    var magnify: (CGFloat, CGPoint, Bool) -> Void
+    var pan: (CGSize) -> Bool
     var turn: (CGFloat) -> Void
     var reset: () -> Void
     var end: () -> Void
@@ -571,12 +595,14 @@ private struct TuneScrollView: NSViewRepresentable {
             if event.clickCount == 2 { input?.reset() }
         }
         override func mouseDragged(with event: NSEvent) {
+            if !event.modifierFlags.contains(.shift),
+               input?.pan(CGSize(width: event.deltaX, height: event.deltaY)) == true { return }
             input?.change(event.deltaX, event.deltaY)
             input?.crop(start, convert(event.locationInWindow, from: nil))
         }
         override func mouseUp(with event: NSEvent) { input?.end() }
         override func magnify(with event: NSEvent) {
-            input?.magnify(event.magnification)
+            input?.magnify(event.magnification, convert(event.locationInWindow, from: nil), event.modifierFlags.contains(.option))
             if event.phase.contains(.ended) || event.phase.contains(.cancelled) { input?.end() }
         }
         override func rotate(with event: NSEvent) {
@@ -592,7 +618,9 @@ private struct TuneScrollView: NSViewRepresentable {
             }
             let direction: CGFloat = event.isDirectionInvertedFromDevice ? 1 : -1
             let factor = direction * (event.hasPreciseScrollingDeltas ? 1 : 32)
-            input?.change(event.scrollingDeltaX * factor, event.scrollingDeltaY * factor)
+            let dx = event.scrollingDeltaX * factor, dy = event.scrollingDeltaY * factor
+            if event.modifierFlags.contains(.shift), input?.pan(CGSize(width: dx, height: dy)) == true { return }
+            input?.change(dx, dy)
             if event.phase.isEmpty {
                 let end = DispatchWorkItem { [weak self] in self?.input?.end() }
                 wheelEnd = end

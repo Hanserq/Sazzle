@@ -244,3 +244,25 @@ public enum PhotoEditorEngine {
         return outURL
     }
 }
+
+/// View-only transform. Never applied to export or undo history.
+public struct PhotoViewport {
+    public private(set) var scale: CGFloat = 1
+    public private(set) var offset: CGSize = .zero
+    public init() {}
+
+    public mutating func zoom(by factor: CGFloat, at point: CGPoint, fitted: CGSize, canvas: CGSize) {
+        let old = scale
+        scale = min(8, max(1, scale * factor))
+        pan(by: CGSize(width: (point.x - old * fitted.width / 2) * (1 - scale / old),
+                       height: (point.y - old * fitted.height / 2) * (1 - scale / old)),
+            fitted: fitted, canvas: canvas)
+    }
+
+    public mutating func pan(by delta: CGSize, fitted: CGSize, canvas: CGSize) {
+        let x = max(0, (fitted.width * scale - canvas.width) / 2)
+        let y = max(0, (fitted.height * scale - canvas.height) / 2)
+        offset.width = max(-x, min(x, offset.width + delta.width))
+        offset.height = max(-y, min(y, offset.height + delta.height))
+    }
+}
