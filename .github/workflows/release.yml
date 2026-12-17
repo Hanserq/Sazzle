@@ -1,0 +1,169 @@
+name: Release Sazzle (macOS, Windows, Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-native:
+    name: macOS Native Swift (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native Sazzle.app (arm64)
+        run: |
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh
+
+      - name: Package .dmg and .zip
+        run: |
+          mkdir -p artifacts
+          hdiutil create -volname "Sazzle" -srcfolder dist/Sazzle.app -ov -format UDZO artifacts/Sazzle-macOS-arm64.dmg
+          ditto -c -k --sequesterRsrc --keepParent dist/Sazzle.app artifacts/Sazzle-macOS-arm64.zip
+          ls -lh artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: artifacts/*
+
+  build-desktop:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Intel (x64)
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            bundle_args: --bundles app,dmg
+            tag: macos-x64
+          - label: Windows 10/11/12 (x64)
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bundle_args: --bundles nsis,msi
+            tag: windows-x64
+          - label: Windows ARM64
+            os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            bundle_args: --bundles nsis
+            tag: windows-arm64
+          - label: Windows 32-bit (x86)
+            os: windows-latest
+            rust_target: i686-pc-windows-msvc
+            bundle_args: --bundles nsis
+            tag: windows-x86
+          - label: Linux (x64)
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            bundle_args: --bundles appimage,deb
+            tag: linux-x64
+          - label: Linux (arm64)
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            bundle_args: --bundles appimage,deb
+            tag: linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install npm dependencies
+        working-directory: sazzle-desktop
+        run: npm ci
+
+      - name: Build Tauri bundles
+        working-directory: sazzle-desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri build -- --target ${{ matrix.rust_target }} ${{ matrix.bundle_args }}
+
+      - name: Collect standardized release assets
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          BUNDLE_DIR="sazzle-desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
+          TAG="${{ matrix.tag }}"
+
+          if [ -d "$BUNDLE_DIR/dmg" ]; then
+            cp "$BUNDLE_DIR/dmg/"*.dmg "artifacts/Sazzle-${TAG}.dmg" || true
+          fi
+          if [ -d "$BUNDLE_DIR/macos" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$BUNDLE_DIR/macos/Sazzle.app" "artifacts/Sazzle-${TAG}.zip" || true
+          fi
+          if [ -d "$BUNDLE_DIR/nsis" ]; then
+            cp "$BUNDLE_DIR/nsis/"*.exe "artifacts/Sazzle-${TAG}-setup.exe" || true
+          fi
+          if [ -d "$BUNDLE_DIR/msi" ]; then
+            cp "$BUNDLE_DIR/msi/"*.msi "artifacts/Sazzle-${TAG}.msi" || true
+          fi
+          if [ -f "sazzle-desktop/src-tauri/target/${{ matrix.rust_target }}/release/sazzle-desktop.exe" ]; then
+            mkdir -p portable_tmp
+            cp "sazzle-desktop/src-tauri/target/${{ matrix.rust_target }}/release/sazzle-desktop.exe" portable_tmp/Sazzle.exe
+            powershell -NoProfile -Command "Compress-Archive -Path 'portable_tmp/Sazzle.exe' -DestinationPath 'artifacts/Sazzle-${TAG}-portable.zip' -Force"
+          fi
+          if [ -d "$BUNDLE_DIR/appimage" ]; then
+            cp "$BUNDLE_DIR/appimage/"*.AppImage "artifacts/Sazzle-${TAG}.AppImage" || true
+          fi
+          if [ -d "$BUNDLE_DIR/deb" ]; then
+            cp "$BUNDLE_DIR/deb/"*.deb "artifacts/Sazzle-${TAG}.deb" || true
+          fi
+          if [ -f "sazzle-desktop/src-tauri/target/${{ matrix.rust_target }}/release/sazzle-desktop" ]; then
+            mkdir -p linux_tmp
+            cp "sazzle-desktop/src-tauri/target/${{ matrix.rust_target }}/release/sazzle-desktop" linux_tmp/sazzle
+            tar -czf "artifacts/Sazzle-${TAG}.tar.gz" -C linux_tmp sazzle || true
+          fi
+          ls -lh artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.tag }}
+          path: artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos-native, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 Checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          name: Sazzle ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: release-assets/*

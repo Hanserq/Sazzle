@@ -3,3 +3,7 @@
 dist/
 .DS_Store
 *.xcuserdata
+sazzle-desktop/node_modules/
+sazzle-desktop/dist/
+sazzle-desktop/src-tauri/target/
+sazzle-desktop/src-tauri/gen/

@@ -1,0 +1,45 @@
+[package]
+name = "sazzle-desktop"
+version = "1.0.0"
+description = "Cross-platform Sazzle floating conversion orb & media studio"
+authors = ["Hanserq"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "sazzle_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "hdr"] }
+zip = { version = "2.2", default-features = false, features = ["deflate", "aes-crypto"] }
+tar = "0.4"
+flate2 = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+csv = "1.3"
+serde_yaml = "0.9"
+toml = "0.8"
+walkdir = "2"
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+base64 = "0.22"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
