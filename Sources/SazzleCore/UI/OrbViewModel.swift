@@ -181,17 +181,30 @@ public final class OrbViewModel: ObservableObject {
 
     // MARK: - Drag & Pointer Tracking
 
-    public func handleDragEntered(paths: [String], pointInStage: CGPoint, now: Date = Date()) {
+    private var manuallyNavigated = false
+
+    private func routeSelection(_ paths: [String]) {
+        let opening = OpeningRing.resolve(paths: paths, workspace: settingsStore.activeWorkspace)
         cancelPendingNav()
         navLatch = nil
+        lastValidHovered = nil
+        hoveredId = nil
+        if optionKeyDown {
+            savedRingBeforeOption = opening
+        } else {
+            ringId = opening
+        }
+    }
+
+    public func handleDragEntered(paths: [String], pointInStage: CGPoint, now: Date = Date()) {
         grantStore.setHover(paths)
         draggedPaths = paths
         isDragging = true
         pickingFromPaste = false
-        ringId = defaultOpenRing
+        manuallyNavigated = false
+        routeSelection(paths)
         activePreset = nil
         estimates = [:]
-        hoveredId = nil
         updatePointer(pointInStage: pointInStage, isDrag: true, now: now)
     }
 
@@ -317,6 +330,7 @@ public final class OrbViewModel: ObservableObject {
 
     private func performNavSwitch(to target: RingId, at pointInStage: CGPoint, now: Date) {
         cancelPendingNav()
+        manuallyNavigated = true
         ringId = target
         lastHoverSwitchAt = now
         let center = CGPoint(x: RingGeometry.stageSize / 2, y: RingGeometry.stageSize / 2)
@@ -435,14 +449,12 @@ public final class OrbViewModel: ObservableObject {
     // MARK: - Paste, Selection Sync & Side Panels
 
     public func startPicking(paths: [String], toDownloads: Bool, fromPaste: Bool = true) {
-        cancelPendingNav()
-        navLatch = nil
         grantStore.grant(paths)
         pickingPaths = paths
         pickingToDownloads = toDownloads
         pickingFromPaste = fromPaste
-        ringId = defaultOpenRing
-        hoveredId = nil
+        manuallyNavigated = false
+        routeSelection(paths)
         activePreset = nil
         lastConsumedSelection = nil
     }
@@ -471,6 +483,7 @@ public final class OrbViewModel: ObservableObject {
         } else if pickingPaths != selected {
             grantStore.grant(selected)
             pickingPaths = selected
+            if !manuallyNavigated { routeSelection(selected) }
             if optionKeyDown {
                 startLiveEstimates()
             }

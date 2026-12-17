@@ -268,7 +268,7 @@ struct SazzleVerifyRunner {
                 )
             }
 
-            let probeFile = dir.appendingPathComponent("probe.jpg").path
+            let probeFile = dir.appendingPathComponent("probe.unknown").path
             try Data("probe".utf8).write(to: URL(fileURLWithPath: probeFile))
 
             let vm = await MainActor.run { makeIsolatedVM() }
@@ -299,7 +299,7 @@ struct SazzleVerifyRunner {
             for parentId in RingId.allCases where parentId != .size && parentId != .custom {
                 guard let parentRing = liveRings[parentId], let pathToParent = navPath(to: parentId, in: liveRings) else { continue }
                 for (navIdx, navItem) in parentRing.items.enumerated() {
-                    guard let targetId = navItem.nav, let targetRing = liveRings[targetId] else { continue }
+                    guard let targetId = navItem.nav, liveRings[targetId] != nil else { continue }
                     let p = stagePoint(ring: parentRing, index: navIdx)
                     let t0 = Date(timeIntervalSince1970: 10_000)
 
@@ -336,6 +336,8 @@ struct SazzleVerifyRunner {
                         }
 
                         // 4) Move to neighboring slice in targetRing (if non-nav exists, test both slice switch & re-arm):
+                        // AI availability can add a lobby slice after the initial snapshot.
+                        let targetRing = vm.currentRing
                         if let backIdx = targetRing.items.firstIndex(where: { $0.nav == parentId }) {
                             let otherIdx = (backIdx + 1) % targetRing.items.count
                             let otherPt = stagePoint(ring: targetRing, index: otherIdx)
@@ -376,6 +378,28 @@ struct SazzleVerifyRunner {
             }
         }
 
+        await runTest("File-aware opening rings and Workshop overrides") {
+            var workspace = WorkspaceConfig(id: "test", name: "Test", mode: .rooms, customSlots: [])
+            let cases: [([String], RingId)] = [
+                ([], .category), (["a.unknown"], .category), (["a.JPG"], .photo),
+                (["a.png", "b.jpg"], .photoTools), (["a.mp4"], .video),
+                (["a.wav"], .music), (["a.pdf"], .officePdf), (["a.docx"], .office),
+                (["a.csv"], .officeData), (["a.ttf"], .filesFonts),
+                (["a.srt"], .videoTranscribe), (["a.zip"], .files),
+                (["a.pdf", "b.jpg"], .office), (["a.pdf", "b.pdf"], .office),
+                (["a.mp4", "b.png"], .files), (["a.jpg", "b.pdf", "c.mov"], .files)
+            ]
+            for (paths, expected) in cases {
+                try check(OpeningRing.resolve(paths: paths, workspace: workspace) == expected, "route \(paths) to \(expected)")
+            }
+            workspace.roomSlots[RingId.photo.rawValue] = ["png", "webp"]
+            try check(OpeningRing.resolve(paths: ["a.png", "b.jpg"], workspace: workspace) == .photo, "preserve Photo shortcuts")
+            workspace.roomSlots[RingId.category.rawValue] = ["cat-files", "jpg"]
+            try check(OpeningRing.resolve(paths: ["a.mp4"], workspace: workspace) == .category, "preserve lobby")
+            workspace.mode = .direct
+            try check(OpeningRing.resolve(paths: ["a.mp4"], workspace: workspace) == .custom, "preserve direct workspace")
+        }
+
         await runTest("Hands-free Selection Sync, Cancel Zombie Guard & Option-Resize Click") {
             let f1 = dir.appendingPathComponent("big1.png")
             let f2 = dir.appendingPathComponent("big2.png")
@@ -403,9 +427,14 @@ struct SazzleVerifyRunner {
                 // B) User selects f1 -> wheel opens; traverses to Photo -> Formats; selects f2 + f3 live
                 vm.applyLiveSelection([f1.path])
                 try check(vm.pickingPaths == [f1.path], "opened wheel for 1st file")
-                let cat = RingLayout.baseRings[.category]!
-                vm.handleStageClick(at: CGPoint(x: 150 + CGFloat(cos(cat.angle(at: 0))) * 90, y: 150 + CGFloat(sin(cat.angle(at: 0))) * 90))
-                let photo = RingLayout.baseRings[.photo]!
+                try check(vm.ringId == .photo, "Finder image opens Photo")
+                vm.updateOptionKey(true)
+                vm.applyLiveSelection([f1.path, "movie.mp4"])
+                try check(vm.ringId == .size, "live changes preserve the Option overlay")
+                vm.updateOptionKey(false)
+                try check(vm.ringId == .files, "mixed live selection opens Files")
+                vm.applyLiveSelection([f1.path])
+                let photo = vm.currentRing
                 let fmtIdx = photo.items.firstIndex(where: { $0.nav == .photoFormats })!
                 vm.handleStageClick(at: CGPoint(x: 150 + CGFloat(cos(photo.angle(at: fmtIdx))) * 90, y: 150 + CGFloat(sin(photo.angle(at: fmtIdx))) * 90))
                 try check(vm.ringId == .photoFormats, "navigated to photoFormats")
@@ -426,13 +455,13 @@ struct SazzleVerifyRunner {
                 vm.applyLiveSelection([f1.path, f2.path])
                 try check(vm.pickingPaths == [f1.path, f2.path], "changed selection opens wheel")
                 vm.startPicking(paths: [f3.path], toDownloads: true, fromPaste: true)
+                try check(vm.ringId == .photo, "pasted image opens Photo")
                 vm.applyLiveSelection([f1.path, f2.path, f3.path])
                 try check(vm.pickingPaths == [f3.path], "Finder poll must NOT clobber clipboard paste session")
 
                 // E) Hands-free Option key preset (720p) + release Option cleanly + click JPG
                 vm.beginHotkeySession(selection: [f1.path])
-                // Navigate to .photo, hold Option, hover 720p, release Option, click JPG
-                vm.handleStageClick(at: CGPoint(x: 150 + CGFloat(cos(cat.angle(at: 0))) * 90, y: 150 + CGFloat(sin(cat.angle(at: 0))) * 90))
+                try check(vm.ringId == .photo, "hotkey opens Photo")
                 vm.updateOptionKey(true)
                 try check(vm.ringId == .size, "Option opens .size")
                 let sizeRing = RingLayout.sizeRing
@@ -467,18 +496,20 @@ struct SazzleVerifyRunner {
 
                 // F) Dragging files and dropping on CENTER core grabs them into hands-free picking mode!
                 let centerPt = CGPoint(x: 150, y: 150)
-                let cat = RingLayout.baseRings[.category]!
                 vm.handleDragEntered(paths: [f1.path, f2.path], pointInStage: centerPt)
                 let grabbed = vm.handleDragDrop(paths: [f1.path, f2.path], pointInStage: centerPt)
                 try check(grabbed && vm.pickingPaths == [f1.path, f2.path] && !vm.isDragging && vm.isRingOpen, "center drop MUST grab multiple files into hands-free picking")
+                try check(vm.ringId == .photoTools && vm.currentRing.items.contains { $0.id == "nobg" }, "batch grab exposes Remove BG")
                 vm.cancelPickingWheel()
                 try check(vm.pickingPaths == nil, "cancel after center grab closes cleanly")
 
-                // G) Dragging and dropping on a nav slice (e.g. Photo) grabs & opens Photo ring hands-free!
-                let catPhotoPt = CGPoint(x: 150 + CGFloat(cos(cat.angle(at: 0))) * 90, y: 150 + CGFloat(sin(cat.angle(at: 0))) * 90)
-                vm.handleDragEntered(paths: [f1.path], pointInStage: catPhotoPt)
-                let grabbedOnNav = vm.handleDragDrop(paths: [f1.path], pointInStage: catPhotoPt)
-                try check(grabbedOnNav && vm.pickingPaths == [f1.path] && vm.ringId == .photo, "drop on nav slice MUST grab file and enter .photo")
+                // G) Drop on Back to grab the file and browse all rooms.
+                vm.handleDragEntered(paths: [f1.path], pointInStage: centerPt)
+                let ring = vm.currentRing
+                let angle = ring.angle(at: ring.items.firstIndex { $0.nav == .category }!)
+                let back = CGPoint(x: 150 + cos(angle) * 90, y: 150 + sin(angle) * 90)
+                let grabbedOnNav = vm.handleDragDrop(paths: [f1.path], pointInStage: back)
+                try check(grabbedOnNav && vm.pickingPaths == [f1.path] && vm.ringId == .category, "Back drop grabs file and enters lobby")
                 vm.closePicking(markConsumed: false)
             }
         }
