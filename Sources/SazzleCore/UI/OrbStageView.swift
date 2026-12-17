@@ -23,6 +23,8 @@ public struct OrbStageView: View {
                 ZStack {
                     ForEach(Array(ring.items.enumerated()), id: \.element.id) { index, item in
                         let hovered = vm.hoveredId == item.id
+                        let back = item.id == "back"
+                        let accent = back ? Color.mint : tokens.accentColor
                         let isPreset = vm.activePreset == item.id
                         let pop = hovered ? RingGeometry.hoverPop : 0
                         let mid = ring.angle(at: index)
@@ -33,7 +35,7 @@ public struct OrbStageView: View {
 
                         ZStack {
                             sliceShape
-                                .fill(sliceFill(hovered: hovered, preset: isPreset, disabled: item.disabled, tokens: tokens))
+                                .fill(sliceFill(back: back, hovered: hovered, preset: isPreset, disabled: item.disabled, tokens: tokens))
 
                             if !hovered && !item.disabled {
                                 sliceShape
@@ -53,18 +55,24 @@ public struct OrbStageView: View {
 
                             sliceShape
                                 .stroke(
-                                    hovered ? tokens.accentColor : Color.white.opacity(item.disabled ? 0.12 : 0.30),
+                                    hovered ? accent : (back ? .mint.opacity(0.8) : Color.white.opacity(item.disabled ? 0.12 : 0.30)),
                                     lineWidth: hovered ? 1.5 : 0.9
                                 )
-                                .shadow(color: hovered ? tokens.accentGlowColor : .clear, radius: hovered ? 8 : 0)
+                                .shadow(color: hovered ? (back ? .mint.opacity(0.5) : tokens.accentGlowColor) : .clear, radius: hovered ? 8 : 0)
 
                             VStack(spacing: 1) {
+                                if back {
+                                    Image(systemName: "arrow.uturn.backward")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(hovered ? Color.black : Color.mint)
+                                        .accessibilityHidden(true)
+                                }
                                 Text(item.label)
                                     .font(.system(size: item.label.count > 7 ? 9.5 : 11, weight: .semibold))
-                                    .foregroundStyle(hovered ? tokens.accentTextColor : Color.white.opacity(item.disabled ? 0.35 : 0.96))
+                                    .foregroundStyle(hovered ? (back ? Color.black : tokens.accentTextColor) : Color.white.opacity(item.disabled ? 0.35 : 0.96))
                                     .lineLimit(1)
                                     .shadow(color: hovered ? .clear : Color.black.opacity(0.45), radius: 2, y: 1)
-                                if let subText {
+                                if !back, let subText {
                                     Text(subText)
                                         .font(.system(size: 8.5, weight: .medium))
                                         .foregroundStyle(hovered ? tokens.accentTextColor.opacity(0.85) : Color.white.opacity(item.disabled ? 0.25 : 0.78))
@@ -133,6 +141,7 @@ public struct OrbStageView: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.82))
                         .lineLimit(2)
+                        .minimumScaleFactor(0.82)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 92)
                         .shadow(color: Color.black.opacity(0.3), radius: 1.5, y: 0.5)
@@ -251,8 +260,9 @@ public struct OrbStageView: View {
         return item.sub
     }
 
-    private func sliceFill(hovered: Bool, preset: Bool, disabled: Bool, tokens: ThemeTokens) -> Color {
+    private func sliceFill(back: Bool, hovered: Bool, preset: Bool, disabled: Bool, tokens: ThemeTokens) -> Color {
         if disabled { return Color.white.opacity(0.04) }
+        if back { return hovered ? .mint : Color(red: 0.02, green: 0.40, blue: 0.40).opacity(0.94) }
         if hovered { return tokens.accentColor }
         if preset { return tokens.accentSecondaryColor.opacity(0.45) }
         return tokens.frostColor.opacity(0.65)

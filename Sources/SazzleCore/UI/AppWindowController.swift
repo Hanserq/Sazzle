@@ -45,7 +45,7 @@ private final class StatusBarDropView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if let screenPt = window?.convertPoint(toScreen: convert(sender.draggingLocation, from: nil)) {
+        if let screenPt = window?.convertPoint(toScreen: sender.draggingLocation) {
             Task { @MainActor in self.onDragWake?(screenPt) }
         }
         return .copy
@@ -306,16 +306,18 @@ public final class DropHostView: NSView {
     }
 
     public override func draggingExited(_ sender: NSDraggingInfo?) {
+        endDragTracking()
+    }
+
+    fileprivate func endDragTracking() {
         stopOptionMonitor()
-        MainActor.assumeIsolated {
-            self.vm?.handleDragExited()
-        }
+        if vm?.isDragging == true { vm?.handleDragExited() }
     }
 
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         stopOptionMonitor()
         let paths = filePaths(from: sender)
-        guard !paths.isEmpty else { return false }
+        guard !paths.isEmpty else { endDragTracking(); return false }
         let pt = stagePoint(from: sender)
         let handled = MainActor.assumeIsolated { () -> Bool in
             self.vm?.handleDragDrop(paths: paths, pointInStage: pt) ?? false
@@ -375,7 +377,15 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     private var presentationID = 0
     private var isDismissing = false
     private var isOrbPresented: Bool { orbPanel.isVisible && !isDismissing }
-    private var summonedByDrag = false
+    private var dragReleaseTask: Task<Void, Never>?
+    private var summonedByDrag = false {
+        didSet {
+            if !summonedByDrag {
+                dragReleaseTask?.cancel()
+                dragReleaseTask = nil
+            }
+        }
+    }
     private var dragTrackChangeCount: Int = -1
     private var dragTrackOrigin: NSPoint?
 
@@ -1024,14 +1034,32 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             positionOrbNear(point: NSEvent.mouseLocation, offsetAside: false)
         }
         presentOrb(activate: activate)
+        // Nonactivating panels can receive Escape without activating Sazzle over Finder.
+        if !activate { orbPanel.makeKey() }
     }
 
     private func summonOrbNextTo(screenPoint: NSPoint) {
         autoHideWorkItem?.cancel()
-        summonedByDrag = true
         guard !isOrbPresented else { return }
+        summonedByDrag = true
         positionOrbNear(point: screenPoint, offsetAside: true)
         presentOrb(activate: false)
+        // Finder can consume mouse-up during a cancelled drag. Watch only this wake.
+        dragReleaseTask = Task { [weak self] in
+            repeat {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            } while NSEvent.pressedMouseButtons & 1 != 0
+            self?.finishDragWake()
+        }
+    }
+
+    private func finishDragWake() {
+        guard summonedByDrag else { return }
+        summonedByDrag = false
+        dragTrackOrigin = nil
+        if !vm.settingsStore.stored.keepOrbVisible {
+            scheduleAutoHide(delay: 0.45)
+        }
     }
 
     private func presentOrb(activate: Bool) {
@@ -1070,6 +1098,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let id = presentationID
         isDismissing = true
         orbPanel.ignoresMouseEvents = true
+        dropHost?.endDragTracking()
         let fade = !vm.isSidePanelOpen && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if vm.pickingPaths != nil { vm.closePicking() }
         if vm.isSidePanelOpen { vm.closeSidePanel() }
@@ -1227,8 +1256,10 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     private func setupGlobalDragMonitor() {
         NotificationCenter.default.addObserver(forName: .sazzleDropAccepted, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.summonedByDrag = false
-                self?.autoHideWorkItem?.cancel()
+                guard let self else { return }
+                self.summonedByDrag = false
+                self.autoHideWorkItem?.cancel()
+                if self.isOrbPresented && self.vm.pickingPaths != nil { self.orbPanel.makeKey() }
             }
         }
         dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
@@ -1236,14 +1267,22 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                 guard let self else { return }
                 if event.type == .leftMouseUp {
                     self.dragTrackOrigin = nil
-                    if self.summonedByDrag && !self.vm.settingsStore.stored.keepOrbVisible {
-                        self.scheduleAutoHide(delay: 0.45)
+                    if self.summonedByDrag {
+                        self.finishDragWake()
                     } else if self.isOrbPresented && !self.vm.isDragging && !self.vm.isSidePanelOpen {
                         self.scheduleFinderSelectionRefresh(delay: 0.09)
                     }
                     return
                 }
-                guard self.vm.settingsStore.stored.summonOnDrag, !self.isOrbPresented else { return }
+                guard self.vm.settingsStore.stored.summonOnDrag else { return }
+                if self.isOrbPresented {
+                    // Move only across displays, never chase the pointer on the same display.
+                    if self.summonedByDrag && !self.vm.isDragging,
+                       let screen = self.orbPanel.screen, !screen.frame.contains(NSEvent.mouseLocation) {
+                        self.positionOrbNear(point: NSEvent.mouseLocation, offsetAside: true)
+                    }
+                    return
+                }
                 let pb = NSPasteboard(name: .drag)
                 let types = pb.types ?? []
                 let looksLikeFiles = types.contains(where: {

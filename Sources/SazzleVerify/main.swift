@@ -500,6 +500,13 @@ struct SazzleVerifyRunner {
                 let grabbed = vm.handleDragDrop(paths: [f1.path, f2.path], pointInStage: centerPt)
                 try check(grabbed && vm.pickingPaths == [f1.path, f2.path] && !vm.isDragging && vm.isRingOpen, "center drop MUST grab multiple files into hands-free picking")
                 try check(vm.ringId == .photoTools && vm.currentRing.items.contains { $0.id == "nobg" }, "batch grab exposes Remove BG")
+                let tools = vm.currentRing
+                let backAngle = tools.angle(at: tools.items.firstIndex { $0.id == "back" }!)
+                let toPhoto = CGPoint(x: 150 + cos(backAngle) * 90, y: 150 + sin(backAngle) * 90)
+                vm.updatePointer(pointInStage: toPhoto, isDrag: false)
+                try check(vm.currentCoreText.title == "Back to Photo", "Back previews its actual parent")
+                vm.handleStageClick(at: toPhoto)
+                try check(vm.ringId == .photo && vm.pickingPaths?.count == 2, "Back keeps the batch selected")
                 vm.cancelPickingWheel()
                 try check(vm.pickingPaths == nil, "cancel after center grab closes cleanly")
 
@@ -508,6 +515,8 @@ struct SazzleVerifyRunner {
                 let ring = vm.currentRing
                 let angle = ring.angle(at: ring.items.firstIndex { $0.nav == .category }!)
                 let back = CGPoint(x: 150 + cos(angle) * 90, y: 150 + sin(angle) * 90)
+                vm.handleDragUpdated(pointInStage: back)
+                try check(vm.currentCoreText.title == "Back to All Rooms", "Back previews the lobby")
                 let grabbedOnNav = vm.handleDragDrop(paths: [f1.path], pointInStage: back)
                 try check(grabbedOnNav && vm.pickingPaths == [f1.path] && vm.ringId == .category, "Back drop grabs file and enters lobby")
                 vm.closePicking(markConsumed: false)

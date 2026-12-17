@@ -173,8 +173,13 @@ public enum CoreTextEngine {
             let isAI = hovered == WorkshopCatalog.aiSummaryId || hovered?.hasPrefix("up-") == true || hovered?.hasPrefix("tr-") == true
             let badge: String? = isAI ? "On-device" : (presetLabel.map { "Size: \($0)" } ?? "Hold ⌥ to resize")
 
-            let hoveredIsNav = hovered.flatMap { id in rings[ringId]?.items.first(where: { $0.id == id })?.nav != nil } ?? false
-            if ringId == .category && (hovered == nil || hoveredIsNav) {
+            if let hovered, let tile = rings[ringId]?.items.first(where: { $0.id == hovered }),
+               let destination = tile.nav {
+                let name = destination == .category ? "All Rooms" : (categoryLabels[destination] ?? tile.label)
+                let title = tile.id == "back" ? "Back to \(name)" : name
+                return CoreText(title: title, hint: dragging ? "Hold to open" : "Click or hover", badge: nil)
+            }
+            if ringId == .category && hovered == nil {
                 let countHint = fileCount > 0 ? "\(fileCount == 1 ? "1 file" : "\(fileCount) files") · Pick a category" : "Pick a category"
                 return CoreText(title: "Convert", hint: countHint, badge: badge)
             }
@@ -183,7 +188,7 @@ public enum CoreTextEngine {
             }
             let title = categoryLabels[ringId] ?? (fileCount == 1 ? "1 file" : "\(fileCount) files")
             let filePrefix = fileCount == 1 ? "1 file · " : "\(fileCount) files · "
-            let hint = dragging ? "\(filePrefix)Point to a format" : "\(filePrefix)Click to convert · 2-finger tap to cancel"
+            let hint = dragging ? "\(filePrefix)Point to a format" : "\(filePrefix)Click a tile\n2-finger tap cancels"
             return CoreText(title: title, hint: hint, badge: badge)
         }
 
