@@ -25,44 +25,22 @@ public struct PhotoEditorView: View {
         URL(fileURLWithPath: path).lastPathComponent
     }
 
+    @State private var choosing = false
+    @State private var axisTravel = CGSize.zero
+    @State private var browseTravel: CGFloat = 0
+    @State private var rotationTravel: CGFloat = 0
+    @State private var isSaving = false
+    @State private var saveError: String?
+    @State private var previewRenderer = PhotoPreviewRenderer()
+    private let mint = Color(red: 0.51, green: 0.94, blue: 0.83)
+    private static let tools = [("Adjust", "slider.horizontal.3"), ("Looks", "camera.filters"),
+                                ("Crop & Turn", "crop.rotate"), ("Resize", "arrow.up.left.and.arrow.down.right")]
+
     public var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack(spacing: 8) {
-                Text(fileName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                if sourceImage != nil {
-                    let out = dimensions(edits)
-                    Text("\(out.width) × \(out.height)")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Undo") { undo() }.disabled(undoStack.isEmpty).controlSize(.small)
-                Button("Redo") { redo() }.disabled(redoStack.isEmpty).controlSize(.small)
-                Button("Compare") {}
-                    .controlSize(.small)
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { _ in comparingOriginal = true }
-                            .onEnded { _ in comparingOriginal = false }
-                    )
-                Button("Save") { save(closeAfter: true) }
-                    .disabled(sourceImage == nil)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                Button("Cancel") { vm.closeSidePanel() }
-                    .controlSize(.small)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-
-            Divider()
-
-            // Canvas
+            header
             ZStack {
-                Color.black.opacity(0.2)
+                Color.black.opacity(0.53)
                 if let previewNSImage {
                     photo(previewNSImage)
                 } else if let loadError {
@@ -72,91 +50,158 @@ public struct PhotoEditorView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider()
-
-            // Tool Tabs & Controls
-            VStack(spacing: 10) {
-                Picker("Tool", selection: $activeTab) {
-                    Text("Adjust").tag(0)
-                    Text("Looks").tag(1)
-                    Text("Crop & Turn").tag(2)
-                    Text("Resize").tag(3)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-
-                switch activeTab {
-                case 0:
-                    adjustControls
-                case 1:
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(EditorLooks.all) { look in
-                                Button(look.label) {
-                                    mutate { $0.adjust = look.adjust }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .tint(edits.adjust == look.adjust ? .accentColor : .secondary)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                case 2:
-                    Text("Drag to crop · Move inside · Resize at edges and corners")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 5) {
-                        Button("⟲ 90°") { mutate { $0 = PhotoEditorEngine.turn($0, clockwise: false) } }
-                        Button("⟳ 90°") { mutate { $0 = PhotoEditorEngine.turn($0, clockwise: true) } }
-                        Button("Flip H") { mutate { $0 = PhotoEditorEngine.flip($0, horizontal: true) } }
-                        Button("Flip V") { mutate { $0 = PhotoEditorEngine.flip($0, horizontal: false) } }
-                        Divider().frame(height: 18)
-                        Button("1:1") { applyAspect(1.0) }
-                        Button("4:5") { applyAspect(0.8) }
-                        Button("16:9") { applyAspect(16.0 / 9.0) }
-                        Button("Reset Crop") { mutate { $0.crop = nil } }
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-                default:
-                    HStack(spacing: 8) {
-                        Button("100%") { mutate { $0.scale = 1.0 } }
-                        Button("75%") { mutate { $0.scale = 0.75 } }
-                        Button("50%") { mutate { $0.scale = 0.5 } }
-                        Button("25%") { mutate { $0.scale = 0.25 } }
-                        if sourceImage != nil {
-                            Divider().frame(height: 18)
-                            ForEach([3840, 1920, 1280, 1080], id: \.self) { edge in
-                                Button("\(edge)px") {
-                                    var unscaled = edits
-                                    unscaled.scale = 1
-                                    let size = dimensions(unscaled)
-                                    let longest = max(size.width, size.height)
-                                    mutate { $0.scale = longest > edge ? Double(edge) / Double(longest) : 1.0 }
-                                }
-                            }
-                        }
-                    }
-                    .controlSize(.small)
+            .clipped()
+            .disabled(isSaving)
+            .focusable()
+            .focusEffectDisabled()
+            .onMoveCommand { direction in
+                guard activeTab == 0 else { return }
+                switch direction {
+                case .up: selected = min(Self.controls.count - 1, selected + 1)
+                case .down: selected = max(0, selected - 1)
+                case .left, .right:
+                    let key = Self.controls[selected].1
+                    mutate { $0.adjust[keyPath: key] = min(100, max(-100, $0.adjust[keyPath: key] + (direction == .right ? 1 : -1))) }
+                default: break
                 }
             }
-            .padding(.vertical, 10)
+            if activeTab != 0 {
+                toolOptions.padding(.vertical, 9)
+                Divider()
+            }
+            HStack(spacing: 6) {
+                ForEach(Self.tools.indices, id: \.self) { index in
+                    let (name, icon) = Self.tools[index]
+                    Button { activeTab = index } label: {
+                        Label(name, systemImage: icon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 15).padding(.vertical, 8)
+                            .foregroundStyle(activeTab == index ? mint : .white.opacity(0.75))
+                            .background(activeTab == index ? mint.opacity(0.13) : .clear, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .accessibilityAddTraits(activeTab == index ? .isSelected : [])
+                }
+            }
+            .buttonStyle(.plain).padding(.vertical, 9)
         }
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 1))
+        .foregroundStyle(.white)
+        .background(Color(white: 0.105))
+        .environment(\.colorScheme, .dark)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.14)))
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: activeTab)
         .onAppear { loadPhoto() }
         .onChange(of: path) { _, _ in loadPhoto() }
         .onChange(of: previewEdits) { _, _ in refreshPreview() }
         .onChange(of: activeTab) { _, _ in finishGesture() }
         .onDisappear { loadTask?.cancel(); renderTask?.cancel() }
+        .alert("Couldn’t save photo", isPresented: Binding(get: { saveError != nil }, set: { _ in saveError = nil })) {
+            Button("OK") { saveError = nil }
+        } message: { Text(saveError ?? "") }
+    }
+
+    private var header: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 10) {
+                Text(fileName).font(.headline).lineLimit(1).truncationMode(.middle)
+                if sourceImage != nil {
+                    let out = dimensions(edits)
+                    Text("\(out.width) × \(out.height)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+            }
+            .frame(height: 48)
+            .overlay(EditorDragRegion())
+            Button { undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                .disabled(undoStack.isEmpty).help("Undo").keyboardShortcut("z")
+            Button { redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                .disabled(redoStack.isEmpty).help("Redo").keyboardShortcut("z", modifiers: [.command, .shift])
+            Divider().frame(height: 16)
+            Label("Compare", systemImage: "rectangle.split.2x1")
+                .foregroundStyle(comparingOriginal ? mint : .white)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in comparingOriginal = true }
+                    .onEnded { _ in comparingOriginal = false })
+                .help("Hold to see the original")
+            Button("Cancel") { vm.closeSidePanel() }.disabled(isSaving)
+            Button(isSaving ? "Saving…" : "Save") { save(closeAfter: true) }
+                .keyboardShortcut("s")
+                .buttonStyle(.borderedProminent).tint(mint).foregroundStyle(.black)
+                .disabled(sourceImage == nil || isSaving)
+        }
+        .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, 18)
+    }
+
+    @ViewBuilder private var toolOptions: some View {
+        switch activeTab {
+        case 1:
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(EditorLooks.all) { look in
+                            Button { mutate { $0.adjust = look.adjust } } label: {
+                                VStack(spacing: 4) {
+                                    LookThumbnail(source: sourceImage, look: look)
+                                        .frame(width: 72, height: 44).clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(edits.adjust == look.adjust ? mint : .clear, lineWidth: 2))
+                                    Text(look.label).font(.caption).foregroundStyle(edits.adjust == look.adjust ? mint : .white)
+                                }
+                            }.id(look.id)
+                        }
+                    }.padding(.horizontal, 16)
+                }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .frame(maxWidth: 776)
+                .buttonStyle(.plain)
+                .onChange(of: edits.adjust) { _, value in
+                    if let look = EditorLooks.all.first(where: { $0.adjust == value }) {
+                        reader.scrollTo(look.id, anchor: .center)
+                    }
+                }
+            }
+        case 2:
+            HStack(spacing: 14) {
+                Button { mutate { $0 = PhotoEditorEngine.turn($0, clockwise: false) } } label: { Image(systemName: "rotate.left") }.help("Turn left")
+                Button { mutate { $0 = PhotoEditorEngine.turn($0, clockwise: true) } } label: { Image(systemName: "rotate.right") }.help("Turn right")
+                Button { mutate { $0 = PhotoEditorEngine.flip($0, horizontal: true) } } label: { Image(systemName: "arrow.left.and.right") }.help("Flip horizontally")
+                Button { mutate { $0 = PhotoEditorEngine.flip($0, horizontal: false) } } label: { Image(systemName: "arrow.up.and.down") }.help("Flip vertically")
+                Divider().frame(height: 18)
+                Button("1:1") { applyAspect(1) }
+                Button("4:5") { applyAspect(0.8) }
+                Button("3:2") { applyAspect(1.5) }
+                Button("16:9") { applyAspect(16.0 / 9) }
+                Button("Reset Crop") { mutate { $0.crop = nil } }.foregroundStyle(mint)
+            }
+            .buttonStyle(.plain).padding(.vertical, 5)
+        case 3:
+            HStack(spacing: 12) {
+                ForEach([100, 75, 50, 25], id: \.self) { percent in
+                    Button("\(percent)%") { mutate { $0.scale = Double(percent) / 100 } }
+                        .foregroundStyle(Int((edits.scale * 100).rounded()) == percent ? mint : .white)
+                }
+                Divider().frame(height: 18)
+                ForEach([3840, 1920, 1280, 1080], id: \.self) { edge in
+                    Button("\(edge)px") {
+                        var unscaled = edits
+                        unscaled.scale = 1
+                        let size = dimensions(unscaled)
+                        mutate { $0.scale = min(1, Double(edge) / Double(max(size.width, size.height))) }
+                    }
+                }
+            }
+            .buttonStyle(.plain).padding(.vertical, 5)
+        default: EmptyView()
+        }
     }
 
     private static let controls: [(String, WritableKeyPath<EditorAdjust, Double>)] = [
         ("Brightness", \.brightness), ("Contrast", \.contrast), ("Saturation", \.saturation),
         ("Warmth", \.warmth), ("Exposure", \.exposure), ("Highlights", \.highlights),
-        ("Shadows", \.shadows), ("Vibrance", \.vibrance)
+        ("Shadows", \.shadows), ("Vibrance", \.vibrance),
+        ("Tint", \.tint), ("Sharpness", \.sharpness), ("Vignette", \.vignette)
     ]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selected = 0
@@ -166,51 +211,81 @@ public struct PhotoEditorView: View {
     @State private var renderTask: Task<Void, Never>?
     @State private var loadTask: Task<Void, Never>?
 
-    private var adjustControls: some View {
-        VStack(spacing: 6) {
-            Text("Swipe up/down to choose · left/right to adjust")
-                .font(.caption).foregroundStyle(.secondary)
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 5) {
-                ForEach(Self.controls.indices, id: \.self) { i in
-                    let (label, key) = Self.controls[i]
-                    HStack(spacing: 5) {
-                        Button(label) { selected = i }
-                            .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
-                            .frame(width: 65, alignment: .leading)
-                            .foregroundStyle(selected == i ? Color.accentColor : .primary)
-                        Slider(value: Binding(get: { edits.adjust[keyPath: key] }, set: { value in
-                            selected = i
-                            if gestureStart == nil { mutate { $0.adjust[keyPath: key] = value } }
-                            else { edits.adjust[keyPath: key] = value }
-                        }), in: -100...100, onEditingChanged: { editing in
-                            if editing { gestureStart = edits; selected = i } else { finishGesture() }
-                        })
-                        .accessibilityLabel(label)
-                        Text("\(Int(edits.adjust[keyPath: key].rounded()))")
-                            .font(.system(size: 11, design: .monospaced)).frame(width: 29, alignment: .trailing)
-                            .onTapGesture(count: 2) { mutate { $0.adjust[keyPath: key] = 0 } }
-                    }
-                    .padding(.horizontal, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(selected == i ? 0.12 : 0)))
+    private var adjustmentHUD: some View {
+        let range = choosing ? max(0, selected - 2)...min(Self.controls.count - 1, selected + 2) : selected...selected
+        return VStack(spacing: 2) {
+            ForEach(Array(range), id: \.self) { index in
+                let (name, key) = Self.controls[index]
+                let value = Int(edits.adjust[keyPath: key].rounded())
+                HStack {
+                    Text(name)
+                    Spacer()
+                    Text(value > 0 ? "+\(value)" : "\(value)").monospacedDigit()
                 }
+                .font(.system(size: 13, weight: index == selected ? .semibold : .regular))
+                .foregroundStyle(index == selected ? mint : .white.opacity(0.72))
+                .padding(.horizontal, 12).frame(height: 30)
+                .background(index == selected && choosing ? mint.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 9))
+                .transition(.opacity)
+            }
+            if !choosing {
+                let value = edits.adjust[keyPath: Self.controls[selected].1]
+                ZStack {
+                    Capsule().fill(.white.opacity(0.25))
+                    Capsule().fill(mint).frame(width: abs(value) * 0.8).offset(x: value * 0.4)
+                    Circle().fill(.white).frame(width: 4, height: 4)
+                }.frame(width: 160, height: 2).padding(.bottom, 7)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(5).frame(width: 200)
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 15))
+        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.white.opacity(0.14)))
+        .shadow(color: .black.opacity(0.22), radius: 10, y: 3)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: selected)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: choosing)
     }
 
     private func tune(dx: CGFloat, dy: CGFloat, width: CGFloat) {
+        guard !comparingOriginal, dx != 0 || dy != 0 else { return }
         if gestureStart == nil { gestureStart = edits }
-        if abs(dy) > abs(dx) * 1.25 {
-            verticalTravel -= dy
-            let steps = Int(verticalTravel / 32)
-            guard steps != 0 else { return }
-            verticalTravel -= Double(steps * 32)
-            selected = min(Self.controls.count - 1, max(0, selected + steps))
-        } else if abs(dx) > abs(dy) * 1.25 {
-            verticalTravel = 0
-            let key = Self.controls[selected].1
-            let value = edits.adjust[keyPath: key] + dx * 200 / max(180, width)
-            edits.adjust[keyPath: key] = max(-100, min(100, value))
+        switch activeTab {
+        case 0:
+            // Accumulate a short change of direction so trackpad jitter cannot change tools.
+            if abs(dy) > abs(dx) * 1.35 {
+                axisTravel.width = 0
+                axisTravel.height += dy
+                guard choosing || abs(axisTravel.height) >= 5 else { return }
+                choosing = true
+                verticalTravel -= axisTravel.height
+                axisTravel.height = 0
+                let steps = Int(verticalTravel / 32)
+                if steps != 0 {
+                    verticalTravel -= Double(steps * 32)
+                    selected = min(Self.controls.count - 1, max(0, selected + steps))
+                }
+            } else if abs(dx) > abs(dy) * 1.35 {
+                axisTravel.height = 0
+                axisTravel.width += dx
+                guard !choosing || abs(axisTravel.width) >= 6 else { return }
+                verticalTravel = 0
+                choosing = false
+                let key = Self.controls[selected].1
+                let change = axisTravel.width * 200 / max(240, min(width, 660))
+                axisTravel.width = 0
+                edits.adjust[keyPath: key] = max(-100, min(100, edits.adjust[keyPath: key] + change))
+            }
+        case 1:
+            browseTravel += abs(dx) >= abs(dy) ? dx : -dy
+            let step = Int(browseTravel / 46)
+            if step != 0 {
+                browseTravel -= CGFloat(step * 46)
+                let looks = EditorLooks.all
+                let current = looks.firstIndex { $0.adjust == edits.adjust } ?? 0
+                edits.adjust = looks[min(looks.count - 1, max(0, current + step))].adjust
+            }
+        case 3:
+            edits.scale = max(0.01, min(1, edits.scale + dx / max(240, min(width, 720))))
+        default: break
         }
     }
 
@@ -220,7 +295,32 @@ public struct PhotoEditorView: View {
             redoStack.removeAll()
         }
         gestureStart = nil
+        choosing = false
+        axisTravel = .zero
         verticalTravel = 0
+        browseTravel = 0
+        rotationTravel = 0
+    }
+
+    private func magnify(_ delta: CGFloat) {
+        guard activeTab == 2 || activeTab == 3 else { return }
+        if gestureStart == nil { gestureStart = edits }
+        if activeTab == 3 {
+            edits.scale = min(1, max(0.01, edits.scale * (1 + delta)))
+        } else {
+            let crop = (edits.crop ?? .full).scaled(by: 1 / max(0.1, 1 + delta))
+            edits.crop = crop == .full ? nil : crop
+        }
+    }
+
+    private func turn(_ degrees: CGFloat) {
+        guard activeTab == 2 else { return }
+        if gestureStart == nil { gestureStart = edits }
+        rotationTravel += degrees
+        if abs(rotationTravel) >= 55 {
+            edits = PhotoEditorEngine.turn(edits, clockwise: rotationTravel < 0)
+            rotationTravel += rotationTravel < 0 ? 90 : -90
+        }
     }
 
     private func photo(_ image: NSImage) -> some View {
@@ -228,37 +328,42 @@ public struct PhotoEditorView: View {
             let scale = min(proxy.size.width / image.size.width, proxy.size.height / image.size.height)
             let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
             ZStack {
-                Image(nsImage: image).resizable()
-                if activeTab == 2 && !comparingOriginal {
-                    cropOverlay(size)
-                } else if activeTab == 0 && !comparingOriginal {
-                    TuneScrollView(change: { dx, dy in tune(dx: dx, dy: dy, width: size.width) }, end: finishGesture)
-                    if gestureStart != nil {
-                        let (label, key) = Self.controls[selected]
-                        Text("\(label)  \(Int(edits.adjust[keyPath: key].rounded()).formatted(.number.sign(strategy: .always())))")
-                            .font(.system(size: 13, weight: .semibold)).monospacedDigit()
-                            .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .id(selected)
-                            .transition(reduceMotion ? .opacity : .push(from: .bottom))
-                            .allowsHitTesting(false)
-                    }
-                }
+                Image(nsImage: image).resizable().interpolation(.high)
+                if activeTab == 2 && !comparingOriginal { cropOverlay(size) }
+                TuneScrollView(
+                    change: { dx, dy in tune(dx: dx, dy: dy, width: size.width) },
+                    crop: { start, point in
+                        guard activeTab == 2 else { return }
+                        if gestureStart == nil { gestureStart = edits }
+                        let crop = gestureStart?.crop ?? .full
+                        let changed = crop.dragged(from: start, to: point, in: size)
+                        edits.crop = changed == .full ? nil : changed
+                    },
+                    magnify: magnify, turn: turn,
+                    reset: {
+                        if activeTab == 0 { mutate { $0.adjust[keyPath: Self.controls[selected].1] = 0 } }
+                    },
+                    end: finishGesture)
             }
             .frame(width: size.width, height: size.height)
-            .contentShape(Rectangle())
-            .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: selected)
-            .gesture(DragGesture(minimumDistance: 3).onChanged { drag in
-                if activeTab == 2 {
-                    if gestureStart == nil { gestureStart = edits }
-                    let crop = gestureStart?.crop ?? .full
-                    let changed = crop.dragged(from: drag.startLocation, to: drag.location, in: size)
-                    edits.crop = changed == .full ? nil : changed
+            .overlay(alignment: .bottom) {
+                Group {
+                    if comparingOriginal {
+                        Text("Original").studioBadge()
+                    } else if activeTab == 0 {
+                        adjustmentHUD
+                    } else if activeTab == 1 {
+                        Text(EditorLooks.all.first { $0.adjust == edits.adjust }?.label ?? "Custom").studioBadge()
+                    } else if activeTab == 3 {
+                        let size = dimensions(edits)
+                        Text("\(Int((edits.scale * 100).rounded()))%   ·   \(size.width) × \(size.height)").studioBadge()
+                    }
                 }
-            }.onEnded { _ in finishGesture() }, including: activeTab == 2 ? .all : .subviews)
+                .padding(.bottom, 18).allowsHitTesting(false)
+            }
             .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }
-        .padding(12)
+        .padding(activeTab == 2 ? 10 : 0)
     }
 
     private func cropOverlay(_ size: CGSize) -> some View {
@@ -301,9 +406,12 @@ public struct PhotoEditorView: View {
     }
 
     private func mutate(_ block: (inout EditorEdits) -> Void) {
+        var next = edits
+        block(&next)
+        guard next != edits else { return }
         undoStack.append(edits)
         redoStack.removeAll()
-        block(&edits)
+        edits = next
     }
 
     private func undo() {
@@ -321,6 +429,8 @@ public struct PhotoEditorView: View {
     private func loadPhoto() {
         loadTask?.cancel()
         renderTask?.cancel()
+        renderTask = nil
+        activeTab = 0
         sourceImage = nil
         previewNSImage = nil
         edits = .identity
@@ -355,16 +465,23 @@ public struct PhotoEditorView: View {
     }
 
     private func refreshPreview() {
-        guard let src = sourceImage else { return }
-        renderTask?.cancel()
-        let value = previewEdits
+        // Keep presenting finished frames while coalescing input to the latest edits.
+        guard let src = sourceImage, renderTask == nil else { return }
         renderTask = Task { @MainActor in
-            guard let rendered = await PhotoPreviewRenderer.shared.render(src, edits: value), !Task.isCancelled else { return }
-            previewNSImage = NSImage(cgImage: rendered, size: NSSize(width: rendered.width, height: rendered.height))
+            while !Task.isCancelled {
+                let value = previewEdits
+                guard let rendered = await previewRenderer.render(src, edits: value),
+                      !Task.isCancelled else { return }
+                previewNSImage = NSImage(cgImage: rendered, size: NSSize(width: rendered.width, height: rendered.height))
+                if previewEdits == value { break }
+            }
+            renderTask = nil
         }
     }
 
     private func save(closeAfter: Bool) {
+        guard !isSaving else { return }
+        isSaving = true
         let url = URL(fileURLWithPath: path)
         let currentEdits = edits
         let outDir = toDownloads ? AppPaths.downloadsDir : nil
@@ -376,10 +493,13 @@ public struct PhotoEditorView: View {
                     vm.historyStore.record([saved.path])
                     vm.onRefreshMenu?()
                     vm.setStatus(CoreStatus(title: "Saved", hint: saved.lastPathComponent, tone: .ok, outputs: [saved.path]), clearAfter: 5)
-                    if closeAfter { vm.closeSidePanel() }
+                    isSaving = false
+                    if closeAfter && vm.sidePanel == .editor(path: url.path, toDownloads: toDownloads) { vm.closeSidePanel() }
                 }
             } catch {
                 await MainActor.run {
+                    isSaving = false
+                    saveError = error.localizedDescription
                     vm.setStatus(CoreStatus(title: "Save failed", hint: error.localizedDescription, tone: .error), clearAfter: 5)
                 }
             }
@@ -387,22 +507,85 @@ public struct PhotoEditorView: View {
     }
 }
 
+private extension Text {
+    func studioBadge() -> some View {
+        font(.system(size: 13, weight: .semibold)).monospacedDigit()
+            .padding(.horizontal, 15).padding(.vertical, 8)
+            .background(.black.opacity(0.7), in: Capsule())
+    }
+}
+
+private struct EditorDragRegion: NSViewRepresentable {
+    final class Handle: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    }
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) {}
+}
+
+private struct LookThumbnail: View {
+    let source: CGImage?
+    let look: EditorLook
+    @State private var thumbnail: CGImage?
+
+    var body: some View {
+        Color(white: 0.16)
+            .overlay {
+                if let thumbnail {
+                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
+                }
+            }
+            .task {
+                guard let source else { return }
+                let adjustment = look.adjust
+                let result = await Task.detached(priority: .utility) {
+                    var edits = EditorEdits.identity
+                    edits.adjust = adjustment
+                    return PhotoEditorEngine.render(ImageEngine.resize(source, rule: .maxEdge(180)), edits: edits)
+                }.value
+                if !Task.isCancelled { thumbnail = result }
+            }
+    }
+}
+
 private struct TuneScrollView: NSViewRepresentable {
     var change: (CGFloat, CGFloat) -> Void
+    var crop: (CGPoint, CGPoint) -> Void
+    var magnify: (CGFloat) -> Void
+    var turn: (CGFloat) -> Void
+    var reset: () -> Void
     var end: () -> Void
 
     final class Surface: NSView {
         var input: TuneScrollView?
+        private var start = CGPoint.zero
+        private var wheelEnd: DispatchWorkItem?
+        override var isFlipped: Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-        override func mouseDown(with event: NSEvent) {}
+        override func mouseDown(with event: NSEvent) {
+            wheelEnd?.cancel()
+            input?.end()
+            start = convert(event.locationInWindow, from: nil)
+            if event.clickCount == 2 { input?.reset() }
+        }
         override func mouseDragged(with event: NSEvent) {
             input?.change(event.deltaX, event.deltaY)
+            input?.crop(start, convert(event.locationInWindow, from: nil))
         }
         override func mouseUp(with event: NSEvent) { input?.end() }
-
+        override func magnify(with event: NSEvent) {
+            input?.magnify(event.magnification)
+            if event.phase.contains(.ended) || event.phase.contains(.cancelled) { input?.end() }
+        }
+        override func rotate(with event: NSEvent) {
+            input?.turn(CGFloat(event.rotation))
+            if event.phase.contains(.ended) || event.phase.contains(.cancelled) { input?.end() }
+        }
         override func scrollWheel(with event: NSEvent) {
             guard event.momentumPhase.isEmpty else { return }
+            wheelEnd?.cancel()
             if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
                 input?.end()
                 return
@@ -410,7 +593,11 @@ private struct TuneScrollView: NSViewRepresentable {
             let direction: CGFloat = event.isDirectionInvertedFromDevice ? 1 : -1
             let factor = direction * (event.hasPreciseScrollingDeltas ? 1 : 32)
             input?.change(event.scrollingDeltaX * factor, event.scrollingDeltaY * factor)
-            if event.phase.isEmpty { input?.end() }
+            if event.phase.isEmpty {
+                let end = DispatchWorkItem { [weak self] in self?.input?.end() }
+                wheelEnd = end
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: end)
+            }
         }
     }
     func makeNSView(context: Context) -> Surface { Surface() }
@@ -418,10 +605,23 @@ private struct TuneScrollView: NSViewRepresentable {
 }
 
 private actor PhotoPreviewRenderer {
-    static let shared = PhotoPreviewRenderer()
+    private var input: CGImage?
+    private var geometry: EditorEdits?
+    private var base: CGImage?
+
     func render(_ source: CGImage, edits: EditorEdits) -> CGImage? {
         guard !Task.isCancelled else { return nil }
-        return PhotoEditorEngine.render(source, edits: edits)
+        var transform = edits
+        transform.adjust = .none
+        if input !== source || geometry != transform {
+            input = source
+            geometry = transform
+            base = PhotoEditorEngine.render(source, edits: transform)
+        }
+        guard let base else { return nil }
+        var color = EditorEdits.identity
+        color.adjust = edits.adjust
+        return PhotoEditorEngine.render(base, edits: color)
     }
 }
 

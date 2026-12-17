@@ -13,24 +13,29 @@ public struct MainStageRootView: View {
             : .center
 
         ZStack(alignment: .center) {
-            HStack(alignment: .top, spacing: 14) {
-                if vm.isSidePanelOpen && vm.panelPlacementSide == .leading {
-                    sidePanelView
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .transition(.move(edge: .leading).combined(with: .opacity))
-                }
+            if vm.sidePanel.isEditor {
+                sidePanelView
+                    .transition(.identity)
+            } else {
+                HStack(alignment: .top, spacing: 14) {
+                    if vm.isSidePanelOpen && vm.panelPlacementSide == .leading {
+                        sidePanelView
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .transition(.move(edge: .leading).combined(with: .opacity))
+                    }
 
-                OrbStageView(vm: vm)
-                    .frame(width: RingGeometry.stageSize, height: RingGeometry.stageSize)
+                    OrbStageView(vm: vm)
+                        .frame(width: RingGeometry.stageSize, height: RingGeometry.stageSize)
 
-                if vm.isSidePanelOpen && vm.panelPlacementSide == .trailing {
-                    sidePanelView
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    if vm.isSidePanelOpen && vm.panelPlacementSide == .trailing {
+                        sidePanelView
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: stageAlignment)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: stageAlignment)
 
             // Centered modal overlays without hard-edged square scrim over desktop wallpaper
             if let prompt = vm.moduleManager.activePrompt {
@@ -65,6 +70,7 @@ public struct MainStageRootView: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: vm.sidePanel)
+        .animation(nil, value: vm.sidePanel.isEditor)
     }
 
     @ViewBuilder

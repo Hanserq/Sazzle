@@ -79,7 +79,6 @@ public struct StoredSettings: Codable, Equatable {
     public var summonOnDrag: Bool
     public var dragShortcut = DragShortcut()
     public var requireControlDrag = false // Existing preferences use this key to enable the shortcut.
-    public var hoverSounds = false
     public var hoverHaptics = false
     public var conversionSounds = false
     public var look: LookSettings
@@ -122,7 +121,6 @@ public struct StoredSettings: Codable, Equatable {
         summonOnDrag = try c.decodeIfPresent(Bool.self, forKey: .summonOnDrag) ?? true
         conversionSounds = try c.decodeIfPresent(Bool.self, forKey: .conversionSounds) ?? false
         hoverHaptics = try c.decodeIfPresent(Bool.self, forKey: .hoverHaptics) ?? false
-        hoverSounds = try c.decodeIfPresent(Bool.self, forKey: .hoverSounds) ?? false
         dragShortcut = try c.decodeIfPresent(DragShortcut.self, forKey: .dragShortcut) ?? DragShortcut()
         requireControlDrag = try c.decodeIfPresent(Bool.self, forKey: .requireControlDrag) ?? false
         look = try c.decodeIfPresent(LookSettings.self, forKey: .look) ?? .default

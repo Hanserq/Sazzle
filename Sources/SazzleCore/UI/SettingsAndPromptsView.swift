@@ -275,9 +275,6 @@ public struct SettingsAndModulesView: View {
                         if vm.settingsStore.stored.requireControlDrag { dragShortcutControls }
                     }
                     rowDivider
-                    toggleRow(icon: "speaker.wave.1", tint: SazzlePalette.blush, title: "Hover sounds",
-                              subtitle: "Play a soft tick when entering a wheel tile.", isOn: preference(\.hoverSounds))
-                    rowDivider
                     toggleRow(icon: "hand.tap", tint: SazzlePalette.rosePink, title: "Hover haptics",
                               subtitle: "Feel a distinct step as you change tiles on a supported trackpad.", isOn: preference(\.hoverHaptics))
                     rowDivider

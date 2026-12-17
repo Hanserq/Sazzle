@@ -9,6 +9,11 @@ public enum ActiveSidePanel: Equatable {
     case editor(path: String, toDownloads: Bool)
     case pages(path: String)
     case summary
+
+    var isEditor: Bool {
+        if case .editor = self { return true }
+        return false
+    }
 }
 
 public struct PasswordPromptState: Identifiable {
@@ -45,15 +50,11 @@ public final class OrbViewModel: ObservableObject {
     @Published public var hoveredId: String? = nil {
         didSet {
             guard hoveredId != nil, hoveredId != oldValue, !isWorkshopOpen else { return }
-            let settings = settingsStore.stored
-            guard settings.hoverSounds || settings.hoverHaptics else { return }
+            guard settingsStore.stored.hoverHaptics else { return }
             let now = ProcessInfo.processInfo.systemUptime
             guard now - lastFeedback >= 0.035 else { return }
             lastFeedback = now
-            if settings.hoverSounds { playCue("Tink", volume: 0.12) }
-            if settings.hoverHaptics {
-                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
-            }
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
         }
     }
     private var lastFeedback: TimeInterval = 0
@@ -63,11 +64,6 @@ public final class OrbViewModel: ObservableObject {
         sound.volume = 0.45
         return sound
     }()
-    private func playCue(_ name: String, volume: Float = 0.3) {
-        guard let sound = NSSound(named: NSSound.Name(name)), !sound.isPlaying else { return }
-        sound.volume = volume
-        sound.play()
-    }
     @Published public var activePreset: String? = nil
     @Published public var optionKeyDown: Bool = false
     @Published public var estimates: [String: CompressEstimate] = [:]

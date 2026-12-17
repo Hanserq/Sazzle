@@ -287,6 +287,7 @@ public final class DropHostView: NSView {
     }
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard vm?.sidePanel.isEditor != true else { return [] }
         let paths = filePaths(from: sender)
         guard !paths.isEmpty else { return [] }
         let pt = stagePoint(from: sender)
@@ -298,6 +299,7 @@ public final class DropHostView: NSView {
     }
 
     public override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard vm?.sidePanel.isEditor != true else { return [] }
         let pt = stagePoint(from: sender)
         MainActor.assumeIsolated {
             self.vm?.handleDragUpdated(pointInStage: pt)
@@ -644,7 +646,18 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         return screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
+    private var preEditorOrbFrame: NSRect?
+
     private func resizeOrbWindow(for panel: ActiveSidePanel, preset: String) {
+        if !panel.isEditor, let saved = preEditorOrbFrame {
+            preEditorOrbFrame = nil
+            let origin = ScreenLayout.clampOrigin(saved.origin, size: saved.size, visibleFrame: activeVisibleFrame(around: saved))
+            orbPanel.setFrame(NSRect(origin: origin, size: saved.size), display: false)
+            if panel == .none {
+                updateGlassFrame(animated: false)
+                return
+            }
+        }
         let vf = activeVisibleFrame()
         let nextFrame: NSRect
         switch panel {
@@ -657,7 +670,12 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                 edgePadding: 16
             )
             vm.panelPlacementSide = .trailing
-        case .workshop, .editor, .pages, .summary:
+        case .editor:
+            guard preEditorOrbFrame == nil else { return }
+            preEditorOrbFrame = orbPanel.frame
+            nextFrame = ScreenLayout.editorFrame(in: vf)
+            orbPanel.makeKey()
+        case .workshop, .pages, .summary:
             let desiredSize: NSSize
             switch preset {
             case "S": desiredSize = NSSize(width: 820, height: 540)

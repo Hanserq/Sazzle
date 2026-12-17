@@ -8,6 +8,10 @@ public enum PanelPlacementSide: Equatable {
 
 /// Computes strictly display-bounded frames for the orb, side panels (Workshop / Editor / Pages / AI Summary), and toasts.
 public enum ScreenLayout {
+    public static func editorFrame(in visibleFrame: NSRect) -> NSRect {
+        visibleFrame.insetBy(dx: visibleFrame.width * 0.1, dy: visibleFrame.height * 0.1)
+    }
+
     public static func safeBounds(for visibleFrame: NSRect, edgePadding: CGFloat = 16) -> NSRect {
         let padX = min(edgePadding, max(0, (visibleFrame.width - 100) / 2))
         let padY = min(edgePadding, max(0, (visibleFrame.height - 100) / 2))

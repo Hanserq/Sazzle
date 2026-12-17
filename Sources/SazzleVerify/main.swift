@@ -133,6 +133,9 @@ struct SazzleVerifyRunner {
             edits.adjust.highlights = -25
             edits.adjust.shadows = 40
             edits.adjust.vibrance = 30
+            edits.adjust.tint = 12
+            edits.adjust.vignette = 30
+            edits.adjust.sharpness = 25
             let rendered = PhotoEditorEngine.render(cg, edits: edits)
             try check(rendered.width == 20 && rendered.height == 40, "rendered dimensions")
         }
@@ -141,6 +144,8 @@ struct SazzleVerifyRunner {
             let canvas = CGSize(width: 400, height: 200)
             let crop = EditorCrop.full.dragged(from: CGPoint(x: 300, y: 150), to: CGPoint(x: 100, y: 50), in: canvas)
             try check(crop.rect(in: canvas) == CGRect(x: 100, y: 50, width: 200, height: 100), "draw in reverse")
+            let inset = EditorCrop.full.scaled(by: 0.5)
+            try check(inset == crop && inset.scaled(by: 3) == .full, "pinch stays centered within the photo")
             let moved = crop.dragged(from: CGPoint(x: 200, y: 100), to: CGPoint(x: 700, y: -100), in: canvas)
             try check(moved.rect(in: canvas) == CGRect(x: 200, y: 0, width: 200, height: 100), "move clamps inside photo")
             let edge = crop.dragged(from: CGPoint(x: 100, y: 100), to: CGPoint(x: -80, y: 40), in: canvas)
@@ -428,12 +433,11 @@ struct SazzleVerifyRunner {
             let stopped = await run([first, second], "jpg", token: token)
             try check(stopped.outputs.isEmpty && stopped.errors.isEmpty, "cancel before first file")
             var old = try JSONDecoder().decode(StoredSettings.self, from: Data("{}".utf8))
-            try check(!old.requireControlDrag && !old.hoverSounds && !old.hoverHaptics && !old.conversionSounds, "existing preferences stay quiet")
+            try check(!old.requireControlDrag && !old.hoverHaptics && !old.conversionSounds, "existing preferences stay quiet")
             try check(old.dragShortcut.key == nil && old.dragShortcut.modifiers != 0, "migrated Control shortcut")
             old.dragShortcut.key = 14
             old.dragShortcut.modifiers = 1 << 20
             old.requireControlDrag = true
-            old.hoverSounds = true
             old.hoverHaptics = true
             old.conversionSounds = true
             let decoded = try JSONDecoder().decode(StoredSettings.self, from: JSONEncoder().encode(old))
@@ -664,6 +668,10 @@ struct SazzleVerifyRunner {
             let orbSz = NSSize(width: 320, height: 320)
 
             for vf in screens {
+                let studio = ScreenLayout.editorFrame(in: vf)
+                try check(abs(studio.midX - vf.midX) < 0.01 && abs(studio.midY - vf.midY) < 0.01 &&
+                    abs(studio.width - vf.width * 0.8) < 0.01 && abs(studio.height - vf.height * 0.8) < 0.01,
+                    "center photo studio in the visible display")
                 let safe = ScreenLayout.safeBounds(for: vf, edgePadding: pad)
                 for point in [NSPoint(x: vf.midX, y: vf.maxY + 8), NSPoint(x: vf.midX, y: vf.minY - 8),
                               NSPoint(x: vf.minX, y: vf.midY), NSPoint(x: vf.maxX, y: vf.midY),

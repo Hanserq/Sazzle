@@ -39,6 +39,13 @@ public struct EditorCrop: Equatable, Codable {
                           width: box.width / size.width, height: box.height / size.height)
     }
 
+    public func scaled(by factor: Double) -> EditorCrop {
+        let k = min(1 / max(width, height), max(factor, 0.04 / min(width, height)))
+        let w = width * k, h = height * k
+        return EditorCrop(x: max(0, min(1 - w, x + (width - w) / 2)),
+                          y: max(0, min(1 - h, y + (height - h) / 2)), width: w, height: h)
+    }
+
     public static let full = EditorCrop(x: 0, y: 0, width: 1, height: 1)
 }
 
@@ -52,6 +59,9 @@ public struct EditorAdjust: Equatable, Codable {
     public var highlights = 0.0
     public var shadows = 0.0
     public var vibrance = 0.0
+    public var tint = 0.0
+    public var sharpness = 0.0
+    public var vignette = 0.0
 
     public static let none = EditorAdjust(brightness: 0, contrast: 0, saturation: 0, warmth: 0)
 }
@@ -195,15 +205,27 @@ public enum PhotoEditorEngine {
         }
 
         // Warmth (temperature shift around 6500K)
-        if abs(a.warmth) > 0.5, let temp = CIFilter(name: "CITemperatureAndTint") {
+        if abs(a.warmth) > 0.5 || abs(a.tint) > 0.5, let temp = CIFilter(name: "CITemperatureAndTint") {
             temp.setValue(ci, forKey: kCIInputImageKey)
             temp.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
             let shifted = 6500.0 - a.warmth * 20.0
-            temp.setValue(CIVector(x: shifted, y: 0), forKey: "inputTargetNeutral")
+            temp.setValue(CIVector(x: shifted, y: -a.tint), forKey: "inputTargetNeutral")
             if let out = temp.outputImage { ci = out }
         }
 
-        return ciContext.createCGImage(ci, from: ci.extent) ?? img
+        let bounds = ci.extent
+        if a.sharpness > 0 {
+            ci = ci.applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: a.sharpness / 65])
+        } else if a.sharpness < 0 {
+            let radius = -a.sharpness * min(bounds.width, bounds.height) / 25_000
+            ci = ci.clampedToExtent().applyingGaussianBlur(sigma: radius).cropped(to: bounds)
+        }
+        if a.vignette != 0 {
+            ci = ci.applyingFilter("CIVignette", parameters: [
+                kCIInputIntensityKey: a.vignette / 50, kCIInputRadiusKey: 1.2
+            ])
+        }
+        return ciContext.createCGImage(ci, from: bounds) ?? img
     }
 
     public static func saveEdited(
