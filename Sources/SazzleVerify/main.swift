@@ -593,6 +593,20 @@ struct SazzleVerifyRunner {
 
             for vf in screens {
                 let safe = ScreenLayout.safeBounds(for: vf, edgePadding: pad)
+                for point in [NSPoint(x: vf.midX, y: vf.maxY + 8), NSPoint(x: vf.midX, y: vf.minY - 8),
+                              NSPoint(x: vf.minX, y: vf.midY), NSPoint(x: vf.maxX, y: vf.midY),
+                              NSPoint(x: vf.midX, y: vf.midY)] {
+                    let origin = ScreenLayout.clampedOrbOrigin(around: point, orbSize: orbSz, offsetAside: true, visibleFrame: vf)
+                    let frame = NSRect(origin: origin, size: orbSz)
+                    try check(safe.contains(frame), "drag target must clear menu bar and Dock")
+                    try check(abs(hypot(frame.midX - point.x, frame.midY - point.y) - 185) < 0.5, "direct approach to drag target")
+                    if point.y == vf.midY {
+                        try check(frame.midY == point.y, "prefer horizontal approach away from top and bottom")
+                    }
+                }
+                let cursor = NSPoint(x: vf.midX, y: vf.midY)
+                let hotkey = ScreenLayout.clampedOrbOrigin(around: cursor, orbSize: orbSz, offsetAside: false, visibleFrame: vf)
+                try check(hotkey == NSPoint(x: vf.midX - 160, y: vf.midY - 160), "hotkey remains centered")
                 let corners: [(name: String, point: NSPoint, expectedSide: PanelPlacementSide)] = [
                     ("top-right",    NSPoint(x: vf.maxX - 5, y: vf.maxY - 5),   .leading),
                     ("bottom-right", NSPoint(x: vf.maxX - 5, y: vf.minY + 5),   .leading),

@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct OrbStageView: View {
     @ObservedObject public var vm: OrbViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCoreHovered = false
 
     public init(vm: OrbViewModel) {
@@ -78,7 +79,7 @@ public struct OrbStageView: View {
                         }
                         .frame(width: RingGeometry.stageSize, height: RingGeometry.stageSize)
                         .offset(x: tx, y: ty)
-                        .animation(.spring(response: 0.20, dampingFraction: 0.78), value: hovered)
+                        .animation(reduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.78), value: hovered)
                     }
                 }
                 .frame(width: RingGeometry.stageSize, height: RingGeometry.stageSize)
@@ -178,7 +179,7 @@ public struct OrbStageView: View {
             }
             .frame(width: RingGeometry.coreSize, height: RingGeometry.coreSize)
             .scaleEffect(open ? RingGeometry.coreOpenScale : 1.0, anchor: .center)
-            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: open)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: open)
             .overlay(alignment: .center) {
                 if !open && !vm.isSidePanelOpen && isCoreHovered {
                     Button {
@@ -231,7 +232,7 @@ public struct OrbStageView: View {
             }
         }
         .frame(width: RingGeometry.stageSize, height: RingGeometry.stageSize)
-        .animation(.spring(response: 0.26, dampingFraction: 0.80), value: open)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.80), value: open)
         .simultaneousGesture(
             SpatialTapGesture()
                 .onEnded { value in

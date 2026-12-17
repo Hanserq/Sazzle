@@ -24,7 +24,7 @@ public enum ScreenLayout {
         )
     }
 
-    /// Places the 320x320 orb near `point`, optionally offset horizontally away from a dragged icon, clamped cleanly inside all 4 edges.
+    /// Keep the drag outside the panel, choosing the shorter inward approach near edges.
     public static func clampedOrbOrigin(
         around point: NSPoint,
         orbSize: NSSize,
@@ -32,9 +32,25 @@ public enum ScreenLayout {
         visibleFrame: NSRect,
         edgePadding: CGFloat = 16
     ) -> NSPoint {
-        let offsetX: CGFloat = offsetAside ? (point.x > visibleFrame.midX ? -185 : 185) : 0
-        let proposed = NSPoint(x: (point.x + offsetX) - orbSize.width / 2, y: point.y - orbSize.height / 2)
-        return clampOrigin(proposed, size: orbSize, visibleFrame: visibleFrame, edgePadding: edgePadding)
+        func origin(dx: CGFloat, dy: CGFloat) -> NSPoint {
+            let proposed = NSPoint(x: point.x + dx - orbSize.width / 2, y: point.y + dy - orbSize.height / 2)
+            return clampOrigin(proposed, size: orbSize, visibleFrame: visibleFrame, edgePadding: edgePadding)
+        }
+        guard offsetAside else { return origin(dx: 0, dy: 0) }
+
+        let gap: CGFloat = 25
+        let dx = (orbSize.width / 2 + gap) * (point.x > visibleFrame.midX ? -1 : 1)
+        let dy = (orbSize.height / 2 + gap) * (point.y > visibleFrame.midY ? -1 : 1)
+        let horizontal = NSRect(origin: origin(dx: dx, dy: 0), size: orbSize)
+        let vertical = NSRect(origin: origin(dx: 0, dy: dy), size: orbSize)
+        let xClear = abs(horizontal.midX - point.x) >= abs(dx) - 0.5
+        let yClear = abs(vertical.midY - point.y) >= abs(dy) - 0.5
+        let verticalTravel = hypot(vertical.midX - point.x, vertical.midY - point.y)
+        let horizontalTravel = hypot(horizontal.midX - point.x, horizontal.midY - point.y)
+        if yClear && (!xClear || verticalTravel + 0.5 < horizontalTravel) {
+            return vertical.origin
+        }
+        return horizontal.origin
     }
 
     /// Computes side-panel placement side (opening inward away from nearest display edge) and bounds strictly clamped inside visibleFrame.

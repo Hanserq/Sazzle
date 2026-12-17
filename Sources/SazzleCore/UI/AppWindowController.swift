@@ -372,6 +372,9 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     private var selectionWorkItem: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
     private var autoHideWorkItem: DispatchWorkItem?
+    private var presentationID = 0
+    private var isDismissing = false
+    private var isOrbPresented: Bool { orbPanel.isVisible && !isDismissing }
     private var summonedByDrag = false
     private var dragTrackChangeCount: Int = -1
     private var dragTrackOrigin: NSPoint?
@@ -425,7 +428,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showOrb(nearCursor: !orbPanel.isVisible, activate: true)
+        showOrb(nearCursor: !isOrbPresented, activate: true)
         return true
     }
 
@@ -524,7 +527,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             .sink { [weak self] _, _, _ in
                 guard let self else { return }
                 self.orbPanel.isMovableByWindowBackground = false
-                self.updateGlassFrame(animated: true)
+                if self.isOrbPresented { self.updateGlassFrame(animated: true) }
                 if self.vm.isRingOpen || self.vm.isSidePanelOpen {
                     self.autoHideWorkItem?.cancel()
                 }
@@ -607,7 +610,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let targetFrame = NSRect(x: cx - diameter / 2, y: cy - diameter / 2, width: diameter, height: diameter)
         let targetRadius = diameter / 2
 
-        if animated {
+        if animated && isOrbPresented && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = vm.isRingOpen ? 0.24 : 0.20
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -671,7 +674,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         if NSApp.activationPolicy() != policy {
             NSApp.setActivationPolicy(policy)
         }
-        if vm.settingsStore.stored.keepOrbVisible && !orbPanel.isVisible {
+        if vm.settingsStore.stored.keepOrbVisible && !isOrbPresented {
             showOrb(activate: false)
         }
     }
@@ -804,7 +807,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let animator = MenuPopoverAnimator()
         let content = SazzleMenuPopoverView(
             vm: vm,
-            isOrbVisible: orbPanel.isVisible,
+            isOrbVisible: isOrbPresented,
             onToggleOrb: { [weak self] in
                 self?.closeMenuPanel(animated: true)
                 self?.toggleOrb()
@@ -894,10 +897,15 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     private func grabFinderSelectionAndShowOrb() {
+        let opening = !isOrbPresented
+        if opening { showOrb(nearCursor: true, activate: false) }
+        let id = presentationID
         Task { @MainActor in
             let selection = await FinderSelectionReader.readSelectionAsync()
+            guard id == self.presentationID, self.isOrbPresented, !self.vm.isDragging,
+                  !self.vm.isSidePanelOpen, !opening || self.vm.pickingPaths == nil else { return }
             self.vm.beginHotkeySession(selection: selection)
-            self.showOrb(nearCursor: true, activate: false)
+            if !opening { self.showOrb(nearCursor: true, activate: false) }
         }
     }
 
@@ -911,7 +919,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             menu.addItem(.separator())
         }
 
-        let toggleTitle = orbPanel.isVisible ? "Hide Sazzle Orb" : "Show Sazzle Orb"
+        let toggleTitle = isOrbPresented ? "Hide Sazzle Orb" : "Show Sazzle Orb"
         let toggle = NSMenuItem(title: toggleTitle, action: #selector(toggleOrb), keyEquivalent: "k")
         toggle.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(toggle)
@@ -1003,57 +1011,83 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     @objc private func toggleOrb() {
-        if orbPanel.isVisible {
+        if isOrbPresented {
             hideOrb()
         } else {
-            Task { @MainActor in
-                let selection = await FinderSelectionReader.readSelectionAsync()
-                self.vm.beginHotkeySession(selection: selection)
-                self.showOrb(nearCursor: true, activate: false)
-            }
+            grabFinderSelectionAndShowOrb()
         }
     }
 
     private func showOrb(nearCursor: Bool = false, activate: Bool) {
-        autoHideWorkItem?.cancel()
         summonedByDrag = false
         if nearCursor {
             positionOrbNear(point: NSEvent.mouseLocation, offsetAside: false)
         }
-        orbPanel.alphaValue = 1
+        presentOrb(activate: activate)
+    }
+
+    private func summonOrbNextTo(screenPoint: NSPoint) {
+        autoHideWorkItem?.cancel()
+        summonedByDrag = true
+        guard !isOrbPresented else { return }
+        positionOrbNear(point: screenPoint, offsetAside: true)
+        presentOrb(activate: false)
+    }
+
+    private func presentOrb(activate: Bool) {
+        autoHideWorkItem?.cancel()
+        presentationID += 1
+        let entering = !isOrbPresented
+        isDismissing = false
+        orbPanel.ignoresMouseEvents = false
+        let fade = entering && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !orbPanel.isVisible { orbPanel.alphaValue = fade ? 0 : 1 }
+        updateGlassFrame(animated: false)
         if activate {
             orbPanel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         } else {
             orbPanel.orderFrontRegardless()
         }
-        updateGlassFrame(animated: false)
-        rebuildTrayMenu()
-    }
-
-    private func summonOrbNextTo(screenPoint: NSPoint) {
-        autoHideWorkItem?.cancel()
-        summonedByDrag = true
-        if !orbPanel.isVisible {
-            positionOrbNear(point: screenPoint, offsetAside: true)
-            orbPanel.alphaValue = 0
-            orbPanel.orderFrontRegardless()
-            updateGlassFrame(animated: false)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
+        if fade {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 orbPanel.animator().alphaValue = 1
             }
-            rebuildTrayMenu()
+        } else {
+            orbPanel.alphaValue = 1
         }
+        rebuildTrayMenu()
     }
 
     private func hideOrb() {
+        guard isOrbPresented else { return }
         autoHideWorkItem?.cancel()
+        selectionWorkItem?.cancel()
         summonedByDrag = false
+        presentationID += 1
+        let id = presentationID
+        isDismissing = true
+        orbPanel.ignoresMouseEvents = true
+        let fade = !vm.isSidePanelOpen && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if vm.pickingPaths != nil { vm.closePicking() }
         if vm.isSidePanelOpen { vm.closeSidePanel() }
-        orbPanel.orderOut(nil)
         rebuildTrayMenu()
+        guard fade else {
+            orbPanel.orderOut(nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            orbPanel.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.presentationID == id else { return }
+                self.orbPanel.orderOut(nil)
+            }
+        }
     }
 
     private func positionOrbNear(point: NSPoint, offsetAside: Bool) {
@@ -1081,7 +1115,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                   self.vm.moduleManager.activePrompt == nil,
                   self.vm.passwordPrompt == nil,
                   self.vm.watermarkPrompt == nil,
-                  self.orbPanel.isVisible else { return }
+                  self.isOrbPresented else { return }
             self.hideOrb()
         }
         autoHideWorkItem = item
@@ -1115,7 +1149,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     @objc private func openWorkshop() {
-        showOrb(nearCursor: !orbPanel.isVisible, activate: true)
+        showOrb(nearCursor: !isOrbPresented, activate: true)
         vm.toggleWorkshop(true)
     }
 
@@ -1204,12 +1238,12 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                     self.dragTrackOrigin = nil
                     if self.summonedByDrag && !self.vm.settingsStore.stored.keepOrbVisible {
                         self.scheduleAutoHide(delay: 0.45)
-                    } else if self.orbPanel.isVisible && !self.vm.isDragging && !self.vm.isSidePanelOpen {
+                    } else if self.isOrbPresented && !self.vm.isDragging && !self.vm.isSidePanelOpen {
                         self.scheduleFinderSelectionRefresh(delay: 0.09)
                     }
                     return
                 }
-                guard self.vm.settingsStore.stored.summonOnDrag, !self.orbPanel.isVisible else { return }
+                guard self.vm.settingsStore.stored.summonOnDrag, !self.isOrbPresented else { return }
                 let pb = NSPasteboard(name: .drag)
                 let types = pb.types ?? []
                 let looksLikeFiles = types.contains(where: {
@@ -1245,7 +1279,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     private func scheduleFinderSelectionRefresh(delay: TimeInterval) {
-        guard orbPanel.isVisible,
+        guard isOrbPresented,
               !vm.isDragging,
               !vm.isSidePanelOpen,
               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else { return }
@@ -1253,15 +1287,16 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let item = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let self,
-                      self.orbPanel.isVisible,
+                      self.isOrbPresented,
                       !self.vm.isDragging,
                       !self.vm.isSidePanelOpen,
                       !self.isReadingSelection,
                       NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else { return }
+                let id = self.presentationID
                 self.isReadingSelection = true
                 let selected = await FinderSelectionReader.readSelectionAsync(timeout: 0.45)
                 self.isReadingSelection = false
-                guard self.orbPanel.isVisible, !self.vm.isDragging, !self.vm.isSidePanelOpen else { return }
+                guard self.presentationID == id, self.isOrbPresented, !self.vm.isDragging, !self.vm.isSidePanelOpen else { return }
                 self.vm.applyLiveSelection(selected)
             }
         }
@@ -1279,7 +1314,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         }
         globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             Task { @MainActor in
-                guard let self, self.orbPanel.isVisible, self.vm.isRingOpen, !self.vm.isSidePanelOpen else { return }
+                guard let self, self.isOrbPresented, self.vm.isRingOpen, !self.vm.isSidePanelOpen else { return }
                 self.vm.updateOptionKey(event.modifierFlags.contains(.option))
             }
         }
@@ -1313,7 +1348,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                     self.vm.closeSidePanel()
                     return nil
                 }
-                if self.orbPanel.isVisible {
+                if self.isOrbPresented {
                     self.hideOrb()
                     return nil
                 }
@@ -1396,7 +1431,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         let size = host.fittingSize
         let vf = activeVisibleFrame()
         let origin = ScreenLayout.clampedToastOrigin(
-            orbFrame: orbPanel.isVisible ? orbPanel.frame : nil,
+            orbFrame: isOrbPresented ? orbPanel.frame : nil,
             toastSize: size,
             visibleFrame: vf,
             edgePadding: 16
