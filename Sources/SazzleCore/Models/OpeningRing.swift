@@ -38,6 +38,47 @@ public enum OpeningRing {
         return customized(parent, in: workspace) ? parent : child
     }
 
+    // A temporary set of shortcuts. Workshop rings remain available unchanged.
+    static func batchRing(paths: [String], opening: RingId, workspace: WorkspaceConfig) -> Ring? {
+        guard paths.count > 1, workspace.mode == .rooms,
+              !customized(.category, in: workspace), !customized(opening, in: workspace) else { return nil }
+        var items: [RingItem] = []
+        switch opening {
+        case .photoTools:
+            items = [
+                RingItem(id: "nobg", label: "Remove", sub: "BG · all"),
+                RingItem(id: "cmp-auto", label: "Compress", sub: "each"),
+                RingItem(id: "png", label: "PNG", sub: "each"),
+                RingItem(id: "jpg", label: "JPG", sub: "each"),
+                RingItem(id: "gif-anim", label: "GIF", sub: "animated"),
+                RingItem(id: "pdf", label: "PDF", sub: "merge"),
+                RingItem(id: "photo-tools-nav", label: "Tools", nav: .photoTools)
+            ]
+        case .office where paths.allSatisfy({ path in
+            let url = URL(fileURLWithPath: path, isDirectory: false)
+            return PDFEngine.isPDF(url) || ImageEngine.isImageFile(url)
+        }):
+            items = [RingItem(id: "pdf", label: "PDF", sub: "merge"),
+                     RingItem(id: "cat-office", label: "Office", nav: .office)]
+        case .files, .category:
+            if paths.allSatisfy({ ArchiveEngine.isArchiveFile(URL(fileURLWithPath: $0, isDirectory: false)) }) {
+                return nil
+            }
+        default:
+            return nil
+        }
+        items += [RingItem(id: "zip", label: "ZIP", sub: "all"),
+                  RingItem(id: "copy-folder", label: "Folder", sub: "copy all")]
+        if opening != .photoTools {
+            items += [RingItem(id: "zip-lock", label: "Lock ZIP", sub: "password"),
+                      RingItem(id: "tar-gz", label: "TAR.GZ"),
+                      RingItem(id: "7z", label: "7Z"),
+                      RingItem(id: "files-more-nav", label: "More", nav: .filesMore)]
+        }
+        items.append(RingItem(id: "back", label: "Back", nav: opening == .photoTools ? .photo : .category))
+        return Ring(id: .batch, items: items)
+    }
+
     private static func customized(_ ring: RingId, in workspace: WorkspaceConfig) -> Bool {
         guard let slots = workspace.roomSlots[ring.rawValue], !slots.isEmpty else { return false }
         return !WorkshopCatalog.isDefaultLayout(ringId: ring, slots: slots, aiSupported: true)

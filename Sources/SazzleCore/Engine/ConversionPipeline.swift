@@ -77,6 +77,41 @@ public enum ConversionPipeline {
         return await Task.detached(priority: .userInitiated) {
             var batch = BatchResult()
 
+            if cancelToken?.isCancelled == true { return batch }
+            if target == "copy-folder", let first = urls.first {
+                let parent = outDir ?? first.deletingLastPathComponent()
+                let folder = OutputPath.namedDirectory(in: parent, baseName: "Sazzle Files")
+                let destination = folder.resolvingSymlinksInPath().standardizedFileURL.path
+                guard !urls.contains(where: { destination.hasPrefix($0.resolvingSymlinksInPath().standardizedFileURL.path + "/") }) else {
+                    batch.errors.append("Choose a destination outside the selected folders.")
+                    return batch
+                }
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                } catch {
+                    batch.errors.append(error.localizedDescription)
+                    return batch
+                }
+                var copied = 0
+                for (i, url) in urls.enumerated() {
+                    if cancelToken?.isCancelled == true { break }
+                    let name = url.lastPathComponent as NSString
+                    let output = OutputPath.namedFile(in: folder, baseName: name.deletingPathExtension, ext: name.pathExtension)
+                    do {
+                        try FileManager.default.copyItem(at: url, to: output)
+                        copied += 1
+                    } catch {
+                        batch.errors.append("\(name): \(error.localizedDescription)")
+                    }
+                    onProgress(ConversionProgress(done: i + 1, total: urls.count, unit: "file"))
+                }
+                if copied > 0 {
+                    batch.outputs = [folder.path]
+                    batch.note = "Copied \(copied) items to \(folder.lastPathComponent)"
+                }
+                return batch
+            }
+
             // Multi-file merge or pack targets
             if ArchiveEngine.archiveTargets.contains(target) {
                 onProgress(ConversionProgress(done: 0, total: 1, unit: "step"))
@@ -93,7 +128,7 @@ public enum ConversionPipeline {
             }
 
             let allImages = !urls.isEmpty && urls.allSatisfy { ImageEngine.isImageFile($0) }
-            if target == "pdf" && urls.count > 1 && allImages {
+            if target == "pdf" && urls.count > 1 && urls.allSatisfy({ PDFEngine.isPDF($0) || ImageEngine.isImageFile($0) }) {
                 do {
                     let item = try PDFEngine.mergeToPDF(inputs: urls, outDir: outDir, options: options)
                     batch.outputs.append(item.path)
@@ -135,6 +170,7 @@ public enum ConversionPipeline {
             // Per-file dispatch
             let total = urls.count
             for (idx, url) in urls.enumerated() {
+                if cancelToken?.isCancelled == true { break }
                 if total > 1 {
                     onProgress(ConversionProgress(done: idx, total: total, unit: "file"))
                 }
@@ -174,7 +210,7 @@ public enum ConversionPipeline {
                     batch.errors.append(error.localizedDescription)
                 }
             }
-            onProgress(ConversionProgress(done: total, total: max(total, 1), unit: "file"))
+            if cancelToken?.isCancelled != true { onProgress(ConversionProgress(done: total, total: max(total, 1), unit: "file")) }
             return batch
         }.value
     }

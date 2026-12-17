@@ -42,7 +42,26 @@ public final class OrbViewModel: ObservableObject {
     @Published public var pickingToDownloads: Bool = false
 
     @Published public var ringId: RingId = .category
-    @Published public var hoveredId: String? = nil
+    @Published public var hoveredId: String? = nil {
+        didSet {
+            guard hoveredId != nil, hoveredId != oldValue, !isWorkshopOpen else { return }
+            let settings = settingsStore.stored
+            guard settings.hoverSounds || settings.hoverHaptics else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastFeedback >= 0.07 else { return }
+            lastFeedback = now
+            if settings.hoverSounds { playCue("Tink", volume: 0.12) }
+            if settings.hoverHaptics {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+        }
+    }
+    private var lastFeedback: TimeInterval = 0
+    private func playCue(_ name: String, volume: Float = 0.3) {
+        guard let sound = NSSound(named: NSSound.Name(name)), !sound.isPlaying else { return }
+        sound.volume = volume
+        sound.play()
+    }
     @Published public var activePreset: String? = nil
     @Published public var optionKeyDown: Bool = false
     @Published public var estimates: [String: CompressEstimate] = [:]
@@ -133,7 +152,9 @@ public final class OrbViewModel: ObservableObject {
     }
 
     public var builtRings: [RingId: Ring] {
-        WorkshopCatalog.buildRings(for: settingsStore.activeWorkspace, aiSupported: summaryEngine.isAvailable)
+        var rings = WorkshopCatalog.buildRings(for: settingsStore.activeWorkspace, aiSupported: summaryEngine.isAvailable)
+        rings[.batch] = batchRing
+        return rings
     }
 
     public var currentRing: Ring {
@@ -181,10 +202,14 @@ public final class OrbViewModel: ObservableObject {
 
     // MARK: - Drag & Pointer Tracking
 
+    private var batchRing: Ring?
     private var manuallyNavigated = false
 
     private func routeSelection(_ paths: [String]) {
-        let opening = OpeningRing.resolve(paths: paths, workspace: settingsStore.activeWorkspace)
+        let workspace = settingsStore.activeWorkspace
+        let base = OpeningRing.resolve(paths: paths, workspace: workspace)
+        batchRing = OpeningRing.batchRing(paths: paths, opening: base, workspace: workspace)
+        let opening: RingId = batchRing == nil ? base : .batch
         cancelPendingNav()
         navLatch = nil
         lastValidHovered = nil
@@ -593,6 +618,7 @@ public final class OrbViewModel: ObservableObject {
                     actionLabel: RingLayout.labelOf(target) ?? target.uppercased(),
                     allowFallback: spec.supportsBuiltInFallback
                 )
+                guard activeCancelToken === cancelToken else { return }
                 if !ready || cancelToken.isCancelled || Task.isCancelled {
                     setStatus(nil)
                     return
@@ -600,6 +626,8 @@ public final class OrbViewModel: ObservableObject {
                 usedFallback = fallback
             }
 
+            guard !cancelToken.isCancelled, !Task.isCancelled else { return }
+            if settingsStore.stored.conversionSounds { playCue("Pop") }
             let opts = settingsStore.conversionOptions(preset: preset)
             let isVideoUpscale = VideoUpscaleEngine.videoUpscaleTargets.contains(target)
             setStatus(CoreStatus(title: "Working", hint: isVideoUpscale ? "Preparing video…" : (paths.count == 1 ? URL(fileURLWithPath: paths[0]).lastPathComponent : "\(paths.count) files"), tone: .busy, progress: 0.04))
@@ -617,7 +645,7 @@ public final class OrbViewModel: ObservableObject {
                 cancelToken: cancelToken
             ) { prog in
                 Task { @MainActor in
-                    guard !cancelToken.isCancelled else { return }
+                    guard !cancelToken.isCancelled, self.activeCancelToken === cancelToken else { return }
                     let pct = Int((prog.fraction * 100).rounded())
                     let hint: String
                     if isVideoUpscale && prog.total > 1 {
@@ -636,6 +664,9 @@ public final class OrbViewModel: ObservableObject {
                 }
             }
 
+            if let current = activeCancelToken, current !== cancelToken { return }
+            activeCancelToken = nil
+            activeConversionTask = nil
             if cancelToken.isCancelled || Task.isCancelled {
                 setStatus(CoreStatus(title: "Cancelled", hint: "Stopped", tone: .ok, outputs: []), clearAfter: 2.2)
                 onConversionFinished?(false)
@@ -663,11 +694,14 @@ public final class OrbViewModel: ObservableObject {
                 onRefreshMenu?()
             }
 
+            if settingsStore.stored.conversionSounds {
+                playCue(result.errors.isEmpty ? "Glass" : "Basso")
+            }
             if !result.errors.isEmpty && result.outputs.isEmpty {
                 setStatus(CoreStatus(title: "Failed", hint: result.errors[0], tone: .error, outputs: []), clearAfter: 5.0)
             } else {
                 let name = result.outputs.first.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Done"
-                setStatus(CoreStatus(title: "Done", hint: result.outputs.count == 1 ? name : "\(result.outputs.count) files · click to show", tone: .ok, outputs: result.outputs), clearAfter: 6.0)
+                setStatus(CoreStatus(title: result.errors.isEmpty ? "Done" : "\(result.errors.count) failed", hint: result.outputs.count == 1 ? name : "\(result.outputs.count) files · click to show", tone: .ok, outputs: result.outputs), clearAfter: 6.0)
             }
 
             if let toast = ConversionPipeline.buildToast(result: result, target: target, preset: preset) {

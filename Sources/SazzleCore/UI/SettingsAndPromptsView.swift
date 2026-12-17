@@ -210,6 +210,13 @@ public struct SettingsAndModulesView: View {
 
     // MARK: - Sections
 
+    private func preference(_ key: WritableKeyPath<StoredSettings, Bool>) -> Binding<Bool> {
+        Binding(get: { vm.settingsStore.stored[keyPath: key] }, set: { value in
+            vm.settingsStore.stored[keyPath: key] = value
+            vm.settingsStore.saveSettings()
+        })
+    }
+
     private var generalPane: some View {
         VStack(spacing: 14) {
             VorssaintSectionCard {
@@ -224,6 +231,22 @@ public struct SettingsAndModulesView: View {
                             set: { vm.settingsStore.setSummonOnDrag($0); vm.onRefreshMenu?() }
                         )
                     )
+                    if vm.settingsStore.stored.summonOnDrag {
+                        rowDivider
+                        toggleRow(icon: "control", tint: SazzlePalette.creamGold,
+                                  title: "Require Control-drag",
+                                  subtitle: "Hold ⌃ while dragging to reveal the orb. Release it once the orb appears.",
+                                  isOn: preference(\.requireControlDrag))
+                    }
+                    rowDivider
+                    toggleRow(icon: "speaker.wave.1", tint: SazzlePalette.blush, title: "Hover sounds",
+                              subtitle: "Play a soft tick when entering a wheel tile.", isOn: preference(\.hoverSounds))
+                    rowDivider
+                    toggleRow(icon: "hand.tap", tint: SazzlePalette.rosePink, title: "Hover haptics",
+                              subtitle: "Feel each tile on a supported trackpad.", isOn: preference(\.hoverHaptics))
+                    rowDivider
+                    toggleRow(icon: "bell", tint: SazzlePalette.creamGold, title: "Conversion sounds",
+                              subtitle: "Play a cue at start, completion or failure, once per batch.", isOn: preference(\.conversionSounds))
                     rowDivider
                     toggleRow(
                         icon: "pin",

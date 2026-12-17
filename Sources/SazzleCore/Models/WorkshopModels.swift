@@ -332,7 +332,7 @@ public enum WorkshopCatalog {
             return ["tar", "tar-xz", "tar-zst", "tar-bz2", "7z-lock", "cbz"]
         case .filesFonts:
             return ["font-desktop", "woff", "woff2", "eot"]
-        case .size:
+        case .size, .batch:
             return []
         }
     }

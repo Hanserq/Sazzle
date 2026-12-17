@@ -3,6 +3,7 @@ import SwiftUI
 
 public enum RingId: String, Codable, CaseIterable, Hashable {
     case category
+    case batch
     case custom
     case photo
     case photoFormats = "photo-formats"
@@ -498,6 +499,7 @@ public enum RingLayout {
     public static let customLabels: [String: String] = [
         "docx-ocr": "WORD OCR",
         "nobg": "Remove BG",
+        "copy-folder": "New Folder",
         "photo-edit": "Photo Editor",
         "colorize": "Colorize",
         "up-2x": "Upscale Photo 2×",

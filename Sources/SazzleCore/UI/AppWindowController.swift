@@ -1283,6 +1283,10 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                     }
                     return
                 }
+                if self.vm.settingsStore.stored.requireControlDrag && !event.modifierFlags.contains(.control) {
+                    self.dragTrackOrigin = nil
+                    return
+                }
                 let pb = NSPasteboard(name: .drag)
                 let types = pb.types ?? []
                 let looksLikeFiles = types.contains(where: {

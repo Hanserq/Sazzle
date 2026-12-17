@@ -50,6 +50,7 @@ public enum ByteFormatter {
 public enum CoreTextEngine {
     private static let categoryLabels: [RingId: String] = [
         .category: "Convert",
+        .batch: "Batch",
         .photo: "Photo",
         .photoFormats: "Formats",
         .photoPro: "Pro / 3D",
@@ -79,7 +80,9 @@ public enum CoreTextEngine {
         switch id {
         case WorkshopCatalog.photoEditorId: return "to open in Photo Editor"
         case "clean": return "to strip metadata"
-        case "nobg": return "to remove background"
+        case "copy-folder": return "to copy all files"
+        case "zip", "zip-lock", "7z", "tar-gz": return fileCount > 1 ? "to pack all files" : "to archive"
+        case "nobg": return fileCount > 1 ? "to cut out all photos" : "to remove background"
         case "colorize": return "to colour with AI"
         case _ where id.hasPrefix("up-"): return "to enlarge with AI"
         case "tr-srt", "tr-vtt": return "to make subtitles with AI"

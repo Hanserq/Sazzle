@@ -54,6 +54,10 @@ public struct StoredSettings: Codable, Equatable {
     public var showInDock: Bool
     public var keepOrbVisible: Bool
     public var summonOnDrag: Bool
+    public var requireControlDrag = false
+    public var hoverSounds = false
+    public var hoverHaptics = false
+    public var conversionSounds = false
     public var look: LookSettings
 
     public static let `default` = StoredSettings(
@@ -92,6 +96,10 @@ public struct StoredSettings: Codable, Equatable {
         showInDock = try c.decodeIfPresent(Bool.self, forKey: .showInDock) ?? true
         keepOrbVisible = try c.decodeIfPresent(Bool.self, forKey: .keepOrbVisible) ?? false
         summonOnDrag = try c.decodeIfPresent(Bool.self, forKey: .summonOnDrag) ?? true
+        conversionSounds = try c.decodeIfPresent(Bool.self, forKey: .conversionSounds) ?? false
+        hoverHaptics = try c.decodeIfPresent(Bool.self, forKey: .hoverHaptics) ?? false
+        hoverSounds = try c.decodeIfPresent(Bool.self, forKey: .hoverSounds) ?? false
+        requireControlDrag = try c.decodeIfPresent(Bool.self, forKey: .requireControlDrag) ?? false
         look = try c.decodeIfPresent(LookSettings.self, forKey: .look) ?? .default
     }
 }

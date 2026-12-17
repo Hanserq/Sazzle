@@ -378,6 +378,43 @@ struct SazzleVerifyRunner {
             }
         }
 
+        await runTest("Mixed PDF merge, duplicate names, batch cancellation and preferences") {
+            let mgr = await MainActor.run { ModuleManager(modelsDir: dir.appendingPathComponent("m"), toolsDir: dir.appendingPathComponent("t")) }
+            func run(_ urls: [URL], _ target: String, token: ConversionCancelToken? = nil) async -> BatchResult {
+                await ConversionPipeline.convertBatch(paths: urls.map(\.path), target: target, toDownloads: false,
+                    preset: nil, password: nil, watermarkText: nil, options: .default, moduleManager: mgr,
+                    useFallbackForModule: false, cancelToken: token, onProgress: { _ in })
+            }
+            let fm = FileManager.default
+            let other = dir.appendingPathComponent("other")
+            try fm.createDirectory(at: other, withIntermediateDirectories: true)
+            let first = dir.appendingPathComponent("sample.png")
+            let second = other.appendingPathComponent("sample.png")
+            try ImageEngine.encodeData(makeTestImage(width: 48, height: 64), format: "png", quality: 100).data.write(to: first)
+            try Data("different".utf8).write(to: second)
+            let pdf = try PDFEngine.mergeToPDF(inputs: [first, first], outDir: dir, options: .default)
+            let merged = await run([first, URL(fileURLWithPath: pdf.path)], "pdf")
+            try check(merged.outputs.count == 1 && merged.errors.isEmpty, "one combined output")
+            let pages = try PDFEngine.openDocument(at: URL(fileURLWithPath: merged.outputs[0])).pageCount
+            try check(pages == 3, "image plus two-page PDF keeps all pages")
+            let folder = await run([first, second], "copy-folder")
+            try check(folder.outputs.count == 1 && folder.errors.isEmpty, "one folder created")
+            let names = try fm.contentsOfDirectory(atPath: folder.outputs[0])
+            try check(Set(names) == ["sample.png", "sample_2.png"] && fm.fileExists(atPath: first.path) && fm.fileExists(atPath: second.path), "copies preserve originals and duplicate names")
+            let token = ConversionCancelToken()
+            token.cancel()
+            let stopped = await run([first, second], "jpg", token: token)
+            try check(stopped.outputs.isEmpty && stopped.errors.isEmpty, "cancel before first file")
+            var old = try JSONDecoder().decode(StoredSettings.self, from: Data("{}".utf8))
+            try check(!old.requireControlDrag && !old.hoverSounds && !old.hoverHaptics && !old.conversionSounds, "existing preferences stay quiet")
+            old.requireControlDrag = true
+            old.hoverSounds = true
+            old.hoverHaptics = true
+            old.conversionSounds = true
+            let decoded = try JSONDecoder().decode(StoredSettings.self, from: JSONEncoder().encode(old))
+            try check(decoded == old, "feedback and drag preferences persist")
+        }
+
         await runTest("File-aware opening rings and Workshop overrides") {
             var workspace = WorkspaceConfig(id: "test", name: "Test", mode: .rooms, customSlots: [])
             let cases: [([String], RingId)] = [
@@ -432,7 +469,8 @@ struct SazzleVerifyRunner {
                 vm.applyLiveSelection([f1.path, "movie.mp4"])
                 try check(vm.ringId == .size, "live changes preserve the Option overlay")
                 vm.updateOptionKey(false)
-                try check(vm.ringId == .files, "mixed live selection opens Files")
+                try check(vm.ringId == .batch && vm.currentRing.items.contains { $0.id == "copy-folder" }, "mixed live selection offers copy folder")
+                try check(!vm.currentRing.items.contains { $0.id == "extract" || $0.id == "nobg" }, "mixed wheel avoids incompatible tools")
                 vm.applyLiveSelection([f1.path])
                 let photo = vm.currentRing
                 let fmtIdx = photo.items.firstIndex(where: { $0.nav == .photoFormats })!
@@ -499,7 +537,7 @@ struct SazzleVerifyRunner {
                 vm.handleDragEntered(paths: [f1.path, f2.path], pointInStage: centerPt)
                 let grabbed = vm.handleDragDrop(paths: [f1.path, f2.path], pointInStage: centerPt)
                 try check(grabbed && vm.pickingPaths == [f1.path, f2.path] && !vm.isDragging && vm.isRingOpen, "center drop MUST grab multiple files into hands-free picking")
-                try check(vm.ringId == .photoTools && vm.currentRing.items.contains { $0.id == "nobg" }, "batch grab exposes Remove BG")
+                try check(vm.ringId == .batch && vm.currentRing.items.contains { $0.id == "nobg" }, "batch grab exposes Remove BG")
                 let tools = vm.currentRing
                 let backAngle = tools.angle(at: tools.items.firstIndex { $0.id == "back" }!)
                 let toPhoto = CGPoint(x: 150 + cos(backAngle) * 90, y: 150 + sin(backAngle) * 90)
