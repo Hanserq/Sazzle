@@ -156,7 +156,9 @@ public final class OrbViewModel: ObservableObject {
     }
 
     public var builtRings: [RingId: Ring] {
-        var rings = WorkshopCatalog.buildRings(for: settingsStore.activeWorkspace, aiSupported: summaryEngine.isAvailable)
+        let count = isDragging ? draggedPaths.count : (pickingPaths?.count ?? 0)
+        var rings = WorkshopCatalog.buildRings(for: settingsStore.activeWorkspace, aiSupported: summaryEngine.isAvailable,
+                                                includeFolder: count > 1 && !isWorkshopOpen)
         rings[.batch] = batchRing
         return rings
     }
@@ -268,7 +270,7 @@ public final class OrbViewModel: ObservableObject {
             }
         }
         let preset = activePreset
-        let activeDropRing = ringId
+        let activeDropRing = currentRing
         let returnRingAfterCenter = optionKeyDown ? (savedRingBeforeOption ?? defaultOpenRing) : ringId
         cancelPendingNav()
         navLatch = nil
@@ -282,7 +284,7 @@ public final class OrbViewModel: ObservableObject {
         estimateTask?.cancel()
 
         // Drop in center core OR on a submenu nav slice: grab files into hands-free wheel mode!
-        guard let pickedId, let item = builtRings[activeDropRing]?.items.first(where: { $0.id == pickedId }), !item.disabled else {
+        guard let pickedId, let item = activeDropRing.items.first(where: { $0.id == pickedId }), !item.disabled else {
             startPicking(paths: paths, toDownloads: false, fromPaste: true)
             ringId = returnRingAfterCenter
             activePreset = preset

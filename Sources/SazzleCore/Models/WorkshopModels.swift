@@ -362,7 +362,7 @@ public enum WorkshopCatalog {
         slots == defaultSlots(for: ringId, aiSupported: aiSupported)
     }
 
-    public static func buildRings(for workspace: WorkspaceConfig, aiSupported: Bool) -> [RingId: Ring] {
+    public static func buildRings(for workspace: WorkspaceConfig, aiSupported: Bool, includeFolder: Bool = false) -> [RingId: Ring] {
         var out = RingLayout.baseRings
         let customItems = slots(for: workspace, ringId: .custom, aiSupported: aiSupported)
             .compactMap { entryMap[$0]?.item }
@@ -384,6 +384,15 @@ public enum WorkshopCatalog {
                 items.append(backItem)
             }
             out[rid] = Ring(id: rid, items: items, start: base.start)
+        }
+
+        if includeFolder {
+            for (id, ring) in out where id != .size && !ring.items.contains(where: { $0.id == "copy-folder" }) {
+                var items = ring.items
+                items.insert(RingItem(id: "copy-folder", label: "Folder", sub: "copy all"),
+                             at: items.firstIndex(where: { $0.id == "back" }) ?? items.count)
+                out[id] = Ring(id: id, items: items, start: ring.start)
+            }
         }
 
         // Re-align child sub-rings in topological order so "Back" always lines up with its parent nav slice even after customization

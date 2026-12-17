@@ -8,6 +8,9 @@ public struct PhotoEditorView: View {
 
     @State private var sourceImage: CGImage?
     @State private var previewNSImage: NSImage?
+    @State private var foreground: (full: CGImage, preview: CGImage, detail: CGImage?)?
+    @State private var cutoutTask: Task<Void, Never>?
+    @State private var quality = 92
     @State private var detailSource: CGImage?
     @State private var detailFrame: (EditorEdits, NSImage)?
     @State private var edits: EditorEdits = .identity
@@ -28,6 +31,7 @@ public struct PhotoEditorView: View {
     }
 
     @State private var viewport = PhotoViewport()
+    @State private var zoomStep = 0
     @State private var choosing = false
     @State private var axisTravel = CGSize.zero
     @State private var browseTravel: CGFloat = 0
@@ -85,6 +89,16 @@ public struct PhotoEditorView: View {
                     }
                     .accessibilityAddTraits(activeTab == index ? .isSelected : [])
                 }
+                Button(action: toggleCutout) {
+                    Label(cutoutTask != nil ? "Isolating…" : "Cutout", systemImage: "person.crop.rectangle")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .foregroundStyle(edits.cutout ? mint : .white.opacity(0.75))
+                        .background(edits.cutout ? mint.opacity(0.13) : .clear, in: Capsule())
+                }
+                .accessibilityAddTraits(edits.cutout ? .isSelected : [])
+                .help("Remove the background on this Mac and save as a transparent PNG")
+                .disabled(sourceImage == nil || cutoutTask != nil || isSaving)
             }
             .buttonStyle(.plain).padding(.vertical, 9)
         }
@@ -97,7 +111,7 @@ public struct PhotoEditorView: View {
         .onAppear { loadPhoto() }
         .onChange(of: path) { _, _ in loadPhoto() }
         .task(id: viewport.scale > 1 && detailSource != nil ? previewEdits : nil) {
-            guard viewport.scale > 1, let detailSource else { detailFrame = nil; return }
+            guard viewport.scale > 1, let detailSource = previewEdits.cutout ? foreground?.detail : detailSource else { detailFrame = nil; return }
             let request = previewEdits
             do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
             let frame = await Task.detached(priority: .utility) {
@@ -108,8 +122,8 @@ public struct PhotoEditorView: View {
         }
         .onChange(of: previewEdits) { _, _ in refreshPreview() }
         .onChange(of: activeTab) { _, _ in finishGesture() }
-        .onDisappear { loadTask?.cancel(); renderTask?.cancel() }
-        .alert("Couldn’t save photo", isPresented: Binding(get: { saveError != nil }, set: { _ in saveError = nil })) {
+        .onDisappear { loadTask?.cancel(); renderTask?.cancel(); cutoutTask?.cancel() }
+        .alert("Photo Studio", isPresented: Binding(get: { saveError != nil }, set: { _ in saveError = nil })) {
             Button("OK") { saveError = nil }
         } message: { Text(saveError ?? "") }
     }
@@ -126,6 +140,10 @@ public struct PhotoEditorView: View {
             }
             .frame(height: 48)
             .overlay(EditorDragRegion())
+            Button { zoomStep -= 1 } label: { Image(systemName: "minus.magnifyingglass") }
+                .disabled(viewport.scale <= 1).help("Zoom out")
+            Button { zoomStep += 1 } label: { Image(systemName: "plus.magnifyingglass") }
+                .disabled(viewport.scale >= 8).help("Zoom in · drag to pan")
             if viewport.scale > 1 {
                 Button { viewport = PhotoViewport() } label: {
                     Label("Fit · \(Int(viewport.scale * 100))%", systemImage: "arrow.down.right.and.arrow.up.left")
@@ -144,10 +162,19 @@ public struct PhotoEditorView: View {
                     .onEnded { _ in comparingOriginal = false })
                 .help("Hold to see the original")
             Button("Cancel") { vm.closeSidePanel() }.disabled(isSaving)
+            if edits.cutout {
+                Text("PNG").font(.caption).foregroundStyle(mint)
+            } else if ["jpg", "jpeg", "heic", "webp", "avif"].contains(ImageEngine.ownWritableExt(URL(fileURLWithPath: path))) {
+                Menu("\(quality)%") {
+                    Picker("Export quality", selection: $quality) {
+                        ForEach([100, 92, 85, 75, 60, 40], id: \.self) { Text("\($0)%").tag($0) }
+                    }
+                }.fixedSize().help("Export quality · lower values usually produce smaller files")
+            }
             Button(isSaving ? "Saving…" : "Save") { save(closeAfter: true) }
                 .keyboardShortcut("s")
                 .buttonStyle(.borderedProminent).tint(mint).foregroundStyle(.black)
-                .disabled(sourceImage == nil || isSaving)
+                .disabled(sourceImage == nil || isSaving || cutoutTask != nil)
         }
         .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
         .padding(.horizontal, 18)
@@ -380,6 +407,10 @@ public struct PhotoEditorView: View {
             }
             .frame(width: size.width, height: size.height)
             .position(x: proxy.size.width / 2 + viewport.offset.width, y: proxy.size.height / 2 + viewport.offset.height)
+            .onChange(of: zoomStep) { old, next in
+                viewport.zoom(by: next > old ? 1.5 : 1 / 1.5, at: CGPoint(x: size.width/2, y: size.height/2),
+                              fitted: fitted, canvas: proxy.size)
+            }
             .onChange(of: fitted) { _, fit in viewport.pan(by: .zero, fitted: fit, canvas: proxy.size) }
             .overlay(alignment: .bottom) {
                 Group {
@@ -460,7 +491,36 @@ public struct PhotoEditorView: View {
         edits = next
     }
 
+    private func toggleCutout() {
+        if foreground != nil {
+            mutate { $0.cutout.toggle() }
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        cutoutTask = Task { @MainActor in
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    let full = try ImageEngine.removeBackground(ImageEngine.decodeCGImage(at: url))
+                    let detail = max(full.width, full.height) > 1600 ? ImageEngine.resize(full, rule: .maxEdge(4096)) : nil
+                    return (full, ImageEngine.resize(full, rule: .maxEdge(1600)), detail)
+                }.value
+                guard !Task.isCancelled else { return }
+                foreground = result
+                finishGesture()
+                mutate { $0.cutout = true }
+            } catch {
+                guard !Task.isCancelled else { return }
+                saveError = error.localizedDescription
+            }
+            cutoutTask = nil
+        }
+    }
+
     private func loadPhoto() {
+        cutoutTask?.cancel()
+        cutoutTask = nil
+        foreground = nil
+        quality = 92
         loadTask?.cancel()
         renderTask?.cancel()
         renderTask = nil
@@ -509,7 +569,8 @@ public struct PhotoEditorView: View {
         renderTask = Task { @MainActor in
             while !Task.isCancelled {
                 let value = previewEdits
-                guard let rendered = await previewRenderer.render(src, edits: value),
+                let input = value.cutout ? (foreground?.preview ?? src) : src
+                guard let rendered = await previewRenderer.render(input, edits: value),
                       !Task.isCancelled else { return }
                 previewNSImage = NSImage(cgImage: rendered, size: NSSize(width: rendered.width, height: rendered.height))
                 if previewEdits == value { break }
@@ -523,11 +584,13 @@ public struct PhotoEditorView: View {
         isSaving = true
         let url = URL(fileURLWithPath: path)
         let currentEdits = edits
+        let exportQuality = quality
+        let subject = edits.cutout ? foreground?.full : nil
         let outDir = toDownloads ? AppPaths.downloadsDir : nil
         let oxi = vm.moduleManager.binaryPath(for: .oxipngOptimizer)
         Task.detached {
             do {
-                let saved = try PhotoEditorEngine.saveEdited(input: url, edits: currentEdits, outDir: outDir, oxipngPath: oxi)
+                let saved = try PhotoEditorEngine.saveEdited(input: url, edits: currentEdits, outDir: outDir, quality: exportQuality, oxipngPath: oxi, foreground: subject)
                 await MainActor.run {
                     vm.historyStore.record([saved.path])
                     vm.onRefreshMenu?()
@@ -617,9 +680,23 @@ private struct TuneScrollView: NSViewRepresentable {
             input?.crop(start, convert(event.locationInWindow, from: nil))
         }
         override func mouseUp(with event: NSEvent) { input?.end() }
-        override func magnify(with event: NSEvent) {
-            input?.magnify(event.magnification, convert(event.locationInWindow, from: nil), event.modifierFlags.contains(.option))
-            if event.phase.contains(.ended) || event.phase.contains(.cancelled) { input?.end() }
+        private var pinchMonitor: Any?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let pinchMonitor { NSEvent.removeMonitor(pinchMonitor); self.pinchMonitor = nil }
+            guard window != nil else { return }
+            // SwiftUI's hosting view can become the gesture responder instead of this surface.
+            pinchMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      !self.isHiddenOrHasHiddenAncestor else { return event }
+                let point = self.convert(event.locationInWindow, from: nil)
+                guard self.visibleRect.contains(point) else { return event }
+                if event.magnification != 0 {
+                    self.input?.magnify(event.magnification, point, event.modifierFlags.contains(.option))
+                }
+                if event.phase.contains(.ended) || event.phase.contains(.cancelled) { self.input?.end() }
+                return nil
+            }
         }
         override func rotate(with event: NSEvent) {
             input?.turn(CGFloat(event.rotation))

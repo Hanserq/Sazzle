@@ -3,6 +3,8 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import PDFKit
+import AppKit
+import CoreText
 import SazzleCore
 
 final class MockModuleURLProtocol: URLProtocol {
@@ -164,9 +166,42 @@ struct SazzleVerifyRunner {
             let size = PhotoEditorEngine.outputSize(originalWidth: 4000, originalHeight: 2000, edits: edits)
             try check(size.width == 1500 && size.height == 3000, "full resolution after crop and turn")
             let rendered = PhotoEditorEngine.render(makeTestImage(width: 400, height: 200), edits: edits)
+            let subject = ImageEngine.makeCGImage(rgba: [0,0,0,0, 15,20,50,255], width: 2, height: 1)!
+            var isolated = EditorEdits.identity
+            isolated.cutout = true
+            let cutout = try PhotoEditorEngine.saveEdited(input: dir.appendingPathComponent("subject.jpg"),
+                                                          edits: isolated, outDir: dir, foreground: subject)
+            let pixels = ImageEngine.extractRGBA8(try ImageEngine.decodeCGImage(at: cutout))!.2
+            try check(cutout.pathExtension == "png" && pixels[3] == 0 && pixels[7] == 255, "cutout preserves transparency")
             try check(rendered.width == 150 && rendered.height == 300, "cropped output matches dimensions")
         }
 
+        await runTest("PDF Studio replaces embedded words without leaving hidden originals") {
+            try await MainActor.run {
+                let ink = ImageEngine.makeCGImage(rgba: [255,255,255,255, 0,0,0,255, 0,0,0,0], width: 3, height: 1)!
+                let lines = try PDFStudio.signatureLines(ink)
+                try check(lines == [[CGPoint(x: 1, y: 0), CGPoint(x: 2, y: 0)]], "signature keeps dark ink only")
+                let url = dir.appendingPathComponent("words.pdf")
+                var sheet = CGRect(x: 0, y: 0, width: 400, height: 300)
+                let context = CGContext(url as CFURL, mediaBox: &sheet, nil)!
+                context.beginPDFPage(nil)
+                context.textPosition = CGPoint(x: 50, y: 100)
+                let line = NSAttributedString(string: "Hello world neighbor", attributes: [.font: NSFont(name: "Helvetica", size: 15)!])
+                CTLineDraw(CTLineCreateWithAttributedString(line), context)
+                context.endPDFPage()
+                context.closePDF()
+                let studio = try PDFStudio(source: url)
+                let page = studio.document.page(at: 0)!
+                let word = page.selectionForWord(at: CGPoint(x: 98, y: 103))!
+                try studio.replaceWord(on: page, selection: word, with: "Earth")
+                studio.undo()
+                try check(studio.document.string?.contains("world") == true, "undo restores old text")
+                studio.redo()
+                let result = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                let output = result.string ?? ""
+                try check(output.contains("Earth") && !output.contains("world") && output.contains("neighbor") && output.contains("Hello"), "searchable replacement: \\(output)")
+            }
+        }
         await runTest("PDF Studio signature, editable text, pages, undo and save copy") {
             let image = dir.appendingPathComponent("studio.png")
             try ImageEngine.encodeData(makeTestImage(width: 240, height: 300), format: "png", quality: 100).data.write(to: image)
@@ -534,6 +569,8 @@ struct SazzleVerifyRunner {
                 vm.beginHotkeySession(selection: [])
                 try check(vm.pickingPaths == nil && !vm.isRingOpen, "empty selection keeps wheel closed until file selected")
 
+                vm.applyLiveSelection(["one.mp4", "two.mp4"])
+                try check(vm.currentRing.items.contains { $0.id == "copy-folder" }, "multi-video wheel offers Folder")
                 // B) User selects f1 -> wheel opens; traverses to Photo -> Formats; selects f2 + f3 live
                 vm.applyLiveSelection([f1.path])
                 try check(vm.pickingPaths == [f1.path], "opened wheel for 1st file")

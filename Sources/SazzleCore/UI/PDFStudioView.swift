@@ -68,12 +68,12 @@ private enum PDFTool: String, CaseIterable {
 
     var hint: String {
         switch self {
-        case .select: "Select text to mark it up, or click a form field to fill it."
+        case .select: "Click a word to edit. Drag to select. Word edits rasterize the page and fit text on white."
         case .move: "Drag a mark to move it. Click added text or a note to edit it."
         case .erase: "Click a mark to remove it."
         case .pen: "Drag to draw."
         case .box, .oval: "Drag across the page to draw a shape."
-        case .text, .note: "Enter text, then click the page to place it."
+        case .text, .note: "Click the page, type, then press Return. Escape cancels."
         case .check, .date: "Click the page to place the stamp."
         case .sign: "Click to place your signature, or drag to set its size."
         }
@@ -87,7 +87,6 @@ private struct PDFWorkspace: View {
     let save: () throws -> Void
     @StateObject private var canvas = StudioPDFView(frame: .zero)
     @State private var tool = PDFTool.select
-    @State private var text = ""
     @State private var query = ""
     @State private var pageNumber = 1
     @State private var color = Color(nsColor: .black)
@@ -95,7 +94,7 @@ private struct PDFWorkspace: View {
     @State private var thickness = 2.0
     @State private var signature: [[CGPoint]] = []
     @State private var capturing = false
-    @State private var editing: PDFAnnotation?
+    @State private var imported = false
     @State private var showPages = true
     @State private var discard = false
     @State private var error: String?
@@ -113,9 +112,8 @@ private struct PDFWorkspace: View {
                     PageStrip(canvas: canvas).frame(width: 126)
                     Divider()
                 }
-                PDFSurface(canvas: canvas, studio: studio, tool: tool, text: text, color: NSColor(color),
-                           fontSize: fontSize, thickness: thickness, signature: signature,
-                           edit: { mark in editing = mark; text = mark.contents ?? "" },
+                PDFSurface(canvas: canvas, studio: studio, tool: tool, color: NSColor(color),
+                           fontSize: fontSize, thickness: thickness, signature: signature, imported: imported,
                            message: { error = $0 })
                 Divider()
                 toolRail
@@ -130,7 +128,7 @@ private struct PDFWorkspace: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .requestPDFClose)) { _ in discard = true }
-        .onChange(of: tool) { _, _ in editing = nil }
+        .onChange(of: tool) { _, _ in canvas.finishText() }
         .alert("PDF Studio", isPresented: Binding(get: { error != nil }, set: { _ in error = nil })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
@@ -139,7 +137,8 @@ private struct PDFWorkspace: View {
             Button("Keep editing", role: .cancel) {}
         }
         .sheet(isPresented: $capturing) {
-            SignaturePad { strokes in
+            SignaturePad { strokes, fromImage in
+                imported = fromImage
                 signature = strokes
                 tool = .sign
             }
@@ -163,6 +162,7 @@ private struct PDFWorkspace: View {
             Button { find() } label: { Image(systemName: "magnifyingglass") }.disabled(query.isEmpty)
             Button("Cancel") { discard = true }.keyboardShortcut(.cancelAction)
             Button("Save Copy") {
+                canvas.finishText()
                 canvas.window?.makeFirstResponder(nil)
                 do { try save() } catch { self.error = error.localizedDescription }
             }.buttonStyle(.borderedProminent).tint(accent).foregroundStyle(.black).keyboardShortcut("s")
@@ -172,15 +172,10 @@ private struct PDFWorkspace: View {
 
     private var actions: some View {
         HStack(spacing: 12) {
-            if editing != nil || tool == .text || tool == .note {
-                TextField("Enter text", text: $text).textFieldStyle(.roundedBorder).frame(maxWidth: 280)
-                if let mark = editing {
-                    Button("Apply") { studio.update(mark, text: text); refresh() }
-                } else if tool == .text {
-                    Picker("Size", selection: $fontSize) {
-                        ForEach([9, 12, 14, 16, 18, 24, 32, 48], id: \.self) { Text("\($0) pt").tag(Double($0)) }
-                    }.labelsHidden().fixedSize()
-                }
+            if tool == .text {
+                Picker("Size", selection: $fontSize) {
+                    ForEach([9, 12, 14, 16, 18, 24, 32, 48], id: \.self) { Text("\($0) pt").tag(Double($0)) }
+                }.labelsHidden().fixedSize()
             } else if tool == .select {
                 Group {
                     Button("Highlight") { markup(.highlight) }
@@ -280,7 +275,6 @@ private struct PDFWorkspace: View {
     }
 
     private func refresh(goTo number: Int? = nil) {
-        editing = nil
         let target = min(max(number ?? pageNumber, 1), doc.pageCount)
         canvas.layoutDocumentView()
         if let page = doc.page(at: target - 1) { canvas.go(to: page) }
@@ -347,12 +341,11 @@ private struct PDFSurface: NSViewRepresentable {
     let canvas: StudioPDFView
     let studio: PDFStudio
     let tool: PDFTool
-    let text: String
     let color: NSColor
     let fontSize: CGFloat
     let thickness: CGFloat
     let signature: [[CGPoint]]
-    let edit: (PDFAnnotation) -> Void
+    let imported: Bool
     let message: (String) -> Void
 
     func makeNSView(context: Context) -> StudioPDFView {
@@ -365,21 +358,144 @@ private struct PDFSurface: NSViewRepresentable {
     }
     func updateNSView(_ view: StudioPDFView, context: Context) { view.input = self }
     static func dismantleNSView(_ view: StudioPDFView, coordinator: ()) {
+        view.finishText(cancel: true)
         view.input = nil
         view.document = nil
     }
 }
 
-private final class StudioPDFView: PDFView, ObservableObject {
+private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegate {
+    private var clickMonitor: Any?
+    private var clickStart: CGPoint?
+    private var field: NSTextField?
+    private var commitText: ((String) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
+        guard window != nil else { return }
+        // PDFKit's document subview handles selection and forms. Observe only
+        // stationary clicks, leaving drag selection and links to PDFKit.
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53, self.field != nil {
+                    self.finishText(cancel: true)
+                    return nil
+                }
+                return event
+            }
+            let p = self.convert(event.locationInWindow, from: nil)
+            if event.type == .leftMouseDown {
+                self.clickStart = nil
+                if let field = self.field, field.bounds.contains(field.convert(event.locationInWindow, from: nil)) { return event }
+                self.finishText()
+                if self.visibleRect.contains(p), event.clickCount == 1, self.input?.tool == .select {
+                    self.clickStart = p
+                    // A native PDFKit tracking loop can consume mouse-up itself.
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.clickStart == p, NSEvent.pressedMouseButtons & 1 == 0,
+                              let window = self.window else { return }
+                        self.clickStart = nil
+                        let end = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                        if hypot(p.x - end.x, p.y - end.y) < 3 { self.selectWord(at: p) }
+                    }
+                }
+            } else if let start = self.clickStart {
+                self.clickStart = nil
+                if hypot(p.x - start.x, p.y - start.y) < 3 {
+                    DispatchQueue.main.async { [weak self] in self?.selectWord(at: p) }
+                }
+            }
+            return event
+        }
+    }
+
+    private func selectWord(at location: CGPoint) {
+        guard let input, input.tool == .select, let page = page(for: location, nearest: false) else { return }
+        let p = convert(location, to: page)
+        if let mark = page.annotation(at: p), !["Highlight", "Underline", "StrikeOut"].contains(mark.type ?? "") {
+            if ["FreeText", "Text"].contains(mark.type ?? ""), input.studio.document.allowsCommenting {
+                editAnnotation(mark, page: page, input: input)
+            }
+            return
+        }
+        guard input.studio.document.allowsDocumentChanges,
+              let selection = page.selectionForWord(at: p), let word = selection.string,
+              !word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let box = selection.bounds(for: page)
+        guard box.insetBy(dx: -1, dy: -1).contains(p) else { return }
+        let index = input.studio.document.index(for: page)
+        let range = selection.range(at: 0, on: page)
+        let cursor = page.characterIndex(at: p)
+        let caret = NSLocationInRange(cursor, range) ? cursor - range.location : 0
+        clearSelection()
+        beginText(on: page, rect: box, value: word, size: box.height * 0.85, caret: caret) { [weak self] next in
+            guard next != word else { return }
+            do {
+                try input.studio.replaceWord(on: page, selection: selection, with: next)
+                self?.layoutDocumentView()
+                if let saved = input.studio.document.page(at: index) { self?.go(to: box, on: saved) }
+            } catch { input.message(error.localizedDescription) }
+        }
+    }
+
+    private func editAnnotation(_ mark: PDFAnnotation, page: PDFPage, input: PDFSurface) {
+        beginText(on: page, rect: mark.bounds, value: mark.contents ?? "", size: mark.font?.pointSize ?? input.fontSize) { text in
+            input.studio.update(mark, text: text)
+        }
+    }
+
+    private func beginText(on page: PDFPage, rect: CGRect, value: String, size: CGFloat,
+                           caret: Int? = nil, commit: @escaping (String) -> Void) {
+        guard let host = documentView else { return }
+        finishText()
+        let area = host.convert(convert(rect, from: page), from: self)
+        let field = NSTextField(string: value)
+        field.font = .systemFont(ofSize: max(11, size * scaleFactor))
+        field.isBezeled = false
+        field.backgroundColor = .white
+        field.textColor = .black
+        field.drawsBackground = true
+        field.usesSingleLineMode = true
+        field.focusRingType = .exterior
+        let width = min(host.bounds.width, max(160, area.width + 30))
+        let height = max(22, field.intrinsicContentSize.height)
+        field.frame = CGRect(x: min(area.minX, host.bounds.maxX - width), y: area.midY - height / 2,
+                             width: width, height: height)
+        field.delegate = self
+        host.addSubview(field, positioned: .above, relativeTo: nil)
+        self.field = field
+        commitText = commit
+        window?.makeFirstResponder(field)
+        if let caret { field.currentEditor()?.selectedRange = NSRange(location: min(caret, (value as NSString).length), length: 0) }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) { finishText() }
+
+    func finishText(cancel: Bool = false) {
+        guard let editor = field else { return }
+        let text = editor.currentEditor()?.string ?? editor.stringValue
+        let commit = commitText
+        field = nil
+        commitText = nil
+        editor.delegate = nil
+        editor.removeFromSuperview()
+        if !cancel { commit?(text) }
+    }
+
+
     var input: PDFSurface?
     private var drawingPage: PDFPage?
     private var points: [CGPoint] = []
     private var moving: PDFAnnotation?
     private var original = CGRect.zero
     private var preview: PDFAnnotation?
+    private var liveInk: InkOverlay?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
+        if let field, let hit, hit === field || hit.isDescendant(of: field) { return hit }
         guard hit != nil, let input, input.tool != .select, !(hit is NSScroller) else { return hit }
         return self
     }
@@ -392,6 +508,14 @@ private final class StudioPDFView: PDFView, ObservableObject {
         let p = convert(location, to: page)
         drawingPage = page
         points = [p]
+        if input.tool == .pen {
+            let overlay = InkOverlay(frame: bounds)
+            overlay.ink = input.color
+            overlay.path.lineWidth = input.thickness * scaleFactor
+            overlay.path.move(to: location)
+            addSubview(overlay, positioned: .above, relativeTo: nil)
+            liveInk = overlay
+        }
         if input.tool == .move || input.tool == .erase {
             guard let mark = page.annotation(at: p), let type = mark.type,
                   ["Ink", "FreeText", "Text", "Square", "Circle", "Highlight", "Underline", "StrikeOut"].contains(type) else {
@@ -419,7 +543,14 @@ private final class StudioPDFView: PDFView, ObservableObject {
             return
         }
         guard [.pen, .box, .oval, .sign].contains(input.tool) else { return }
-        if input.tool == .pen { points.append(p) }
+        if input.tool == .pen, let last = points.last {
+            guard hypot(p.x - last.x, p.y - last.y) * scaleFactor >= 0.6 else { return }
+            let filtered = CGPoint(x: last.x * 0.24 + p.x * 0.76, y: last.y * 0.24 + p.y * 0.76)
+            points.append(filtered)
+            liveInk?.path.line(to: convert(filtered, from: page))
+            liveInk?.needsDisplay = true
+            return
+        }
         if let preview { page.removeAnnotation(preview) }
         preview = annotation(on: page, from: start, to: p, input: input)
         if let preview { page.addAnnotation(preview) }
@@ -430,10 +561,12 @@ private final class StudioPDFView: PDFView, ObservableObject {
             if input?.tool == .select { super.mouseUp(with: event) }
             return
         }
+        liveInk?.removeFromSuperview()
+        liveInk = nil
         defer { drawingPage = nil; points = []; moving = nil; preview = nil }
         if let moving {
             if moving.bounds == original && ["Text", "FreeText"].contains(moving.type ?? "") {
-                input.edit(moving)
+                editAnnotation(moving, page: page, input: input)
             } else {
                 input.studio.move(moving, from: original, to: moving.bounds)
             }
@@ -441,6 +574,19 @@ private final class StudioPDFView: PDFView, ObservableObject {
         }
         if let preview { page.removeAnnotation(preview) }
         let end = pagePoint(event, on: page)
+        if input.tool == .text || input.tool == .note {
+            if let mark = page.annotation(at: start), ["FreeText", "Text"].contains(mark.type ?? "") {
+                editAnnotation(mark, page: page, input: input)
+                return
+            }
+            let rect = CGRect(x: start.x, y: start.y - input.fontSize, width: 200, height: input.fontSize)
+            beginText(on: page, rect: rect, value: "", size: input.fontSize) { [weak self] text in
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let mark = self?.annotation(on: page, from: start, to: end, input: input, entered: text) else { return }
+                input.studio.add([(page, mark)])
+            }
+            return
+        }
         if input.tool == .pen { points.append(end) }
         if let mark = annotation(on: page, from: start, to: end, input: input) {
             input.studio.add([(page, mark)])
@@ -453,7 +599,7 @@ private final class StudioPDFView: PDFView, ObservableObject {
         return CGPoint(x: max(box.minX, min(point.x, box.maxX)), y: max(box.minY, min(point.y, box.maxY)))
     }
 
-    private func annotation(on page: PDFPage, from start: CGPoint, to end: CGPoint, input: PDFSurface) -> PDFAnnotation? {
+    private func annotation(on page: PDFPage, from start: CGPoint, to end: CGPoint, input: PDFSurface, entered: String = "") -> PDFAnnotation? {
         let sheet = page.bounds(for: displayBox)
         func place(_ size: CGSize) -> CGRect {
             let w = min(size.width, sheet.width), h = min(size.height, sheet.height)
@@ -479,7 +625,8 @@ private final class StudioPDFView: PDFView, ObservableObject {
                 convert(CGPoint(x: x + (p.x - source.minX) * factor,
                                 y: y + (p.y - source.minY) * factor * (isFlipped ? 1 : -1)), to: page)
             } }
-            return PDFStudio.ink(strokes, color: input.color, width: input.thickness)
+            let widthInPoints = input.tool == .sign && input.imported ? 1.25 * factor / scaleFactor : input.thickness
+            return PDFStudio.ink(strokes, color: input.color, width: widthInPoints)
         case .box, .oval:
             let box = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
                              width: abs(end.x - start.x), height: abs(end.y - start.y))
@@ -491,11 +638,8 @@ private final class StudioPDFView: PDFView, ObservableObject {
             mark.color = input.color
             return mark
         case .text, .date, .note:
-            let text = input.tool == .date ? Date.now.formatted(date: .abbreviated, time: .omitted) : input.text
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                input.message("Enter text in the top bar before placing it.")
-                return nil
-            }
+            let text = input.tool == .date ? Date.now.formatted(date: .abbreviated, time: .omitted) : entered
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             if input.tool == .note {
                 let note = PDFAnnotation(bounds: place(CGSize(width: 20, height: 20)), forType: .text, withProperties: nil)
                 note.contents = text
@@ -516,16 +660,43 @@ private final class StudioPDFView: PDFView, ObservableObject {
     }
 }
 
+private final class InkOverlay: NSView {
+    let path = NSBezierPath()
+    var ink = NSColor.black
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        ink.setStroke()
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.stroke()
+    }
+}
+
 private struct SignaturePad: View {
-    let accept: ([[CGPoint]]) -> Void
+    let accept: ([[CGPoint]], Bool) -> Void
+    @State private var importError: String?
     @Environment(\.dismiss) private var dismiss
     @State private var strokes: [[CGPoint]] = []
     @State private var current: [CGPoint] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Draw your signature").font(.title2.bold())
-            Text("Drag to sign. You can reuse this signature until you close the document.")
+            HStack {
+                Text("Your signature").font(.title2.bold())
+                Spacer()
+                Button("Import Image…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [.image]
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    do {
+                        let lines = try PDFStudio.signatureLines(ImageEngine.decodeCGImage(at: url))
+                        accept(lines, true)
+                        dismiss()
+                    } catch { importError = error.localizedDescription }
+                }
+            }
+            if let importError { Text(importError).foregroundStyle(.red) }
+            Text("Draw below or import dark ink on white or transparent paper.")
                 .foregroundStyle(.secondary)
             Canvas { context, size in
                 var guide = Path()
@@ -552,7 +723,7 @@ private struct SignaturePad: View {
                 Button("Clear") { strokes = [] }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Use signature") { accept(strokes); dismiss() }
+                Button("Use signature") { accept(strokes, false); dismiss() }
                     .disabled(strokes.isEmpty).keyboardShortcut(.defaultAction)
             }
         }.padding(24)

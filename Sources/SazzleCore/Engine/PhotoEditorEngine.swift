@@ -72,6 +72,7 @@ public struct EditorEdits: Equatable, Codable {
     public var flipV: Bool
     public var crop: EditorCrop?
     public var scale: Double // 0.01..1.0
+    public var cutout = false
     public var adjust: EditorAdjust
 
     public static let identity = EditorEdits(rotation: 0, flipH: false, flipV: false, crop: nil, scale: 1.0, adjust: .none)
@@ -233,11 +234,17 @@ public enum PhotoEditorEngine {
         edits: EditorEdits,
         outDir: URL?,
         quality: Int = 92,
-        oxipngPath: String? = nil
+        oxipngPath: String? = nil,
+        foreground: CGImage? = nil
     ) throws -> URL {
-        let source = try ImageEngine.decodeCGImage(at: input)
+        let source: CGImage
+        if edits.cutout {
+            source = try foreground ?? ImageEngine.removeBackground(ImageEngine.decodeCGImage(at: input))
+        } else {
+            source = try ImageEngine.decodeCGImage(at: input)
+        }
         let edited = render(source, edits: edits)
-        let ext = ImageEngine.ownWritableExt(input)
+        let ext = edits.cutout ? "png" : ImageEngine.ownWritableExt(input)
         let (data, finalExt) = try ImageEngine.encodeData(edited, format: ext, quality: quality, oxipngPath: oxipngPath)
         let outURL = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: "edited", ext: finalExt)
         try data.write(to: outURL, options: .atomic)
