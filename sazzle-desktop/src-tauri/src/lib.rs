@@ -2,6 +2,7 @@ pub mod engines;
 pub mod models;
 pub mod modules;
 pub mod settings;
+pub mod updater;
 
 use engines::unique_file;
 use models::{
@@ -40,6 +41,7 @@ impl Default for AppState {
 #[tauri::command]
 fn get_bootstrap() -> BootstrapPayload {
     BootstrapPayload {
+        version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         settings: settings::load_settings(),
@@ -470,6 +472,32 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<updater::UpdateInfo, String> {
+    let info = updater::check_for_updates().await?;
+    let _ = app.emit("sazzle://update-checked", &info);
+    Ok(info)
+}
+
+#[tauri::command]
+async fn install_update_and_relaunch(app: AppHandle) -> Result<(), String> {
+    updater::install_update_and_relaunch(app).await
+}
+
+#[tauri::command]
+fn relaunch_app(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        app.restart();
+    });
+}
+
+#[tauri::command]
+fn reveal_app_location() -> Result<(), String> {
+    let target = updater::app_bundle_location().ok_or_else(|| "App path unavailable".to_string())?;
+    reveal_in_folder(target.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -506,14 +534,38 @@ pub fn run() {
             }
             let _ = app.global_shortcut().register(settings.global_hotkey.as_str());
 
+            if settings.auto_check_updates {
+                let app_upd = app.handle().clone();
+                let auto_install = settings.auto_install_updates;
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if let Ok(info) = updater::check_for_updates().await {
+                        let _ = app_upd.emit("sazzle://update-checked", &info);
+                        if auto_install && info.update_available {
+                            let busy = app_upd
+                                .state::<AppState>()
+                                .cancellations
+                                .lock()
+                                .map(|m| !m.is_empty())
+                                .unwrap_or(false);
+                            if !busy {
+                                let _ = updater::install_update_and_relaunch(app_upd.clone()).await;
+                            }
+                        }
+                    }
+                });
+            }
+
             let show_item = MenuItem::with_id(app, "toggle-orb", "Show / Hide Orb", true, None::<&str>)?;
             let cmd_item = MenuItem::with_id(app, "open-tray", "Command Center", true, None::<&str>)?;
             let workshop_item = MenuItem::with_id(app, "open-workshop", "Ring Workshop", true, None::<&str>)?;
             let settings_item = MenuItem::with_id(app, "open-settings", "Settings & Modules", true, None::<&str>)?;
+            let update_item = MenuItem::with_id(app, "check-updates", "Check for Updates…", true, None::<&str>)?;
+            let relaunch_item = MenuItem::with_id(app, "relaunch", "Relaunch Sazzle", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Sazzle", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&show_item, &cmd_item, &workshop_item, &settings_item, &quit_item],
+                &[&show_item, &cmd_item, &workshop_item, &settings_item, &update_item, &relaunch_item, &quit_item],
             )?;
 
             let tray_png = include_bytes!("../icons/tray.png");
@@ -538,6 +590,12 @@ pub fn run() {
                     }
                     "open-settings" => {
                         let _ = open_window(app.clone(), "settings".to_string(), None);
+                    }
+                    "check-updates" => {
+                        let _ = open_window(app.clone(), "settings".to_string(), Some("about".to_string()));
+                    }
+                    "relaunch" => {
+                        relaunch_app(app.clone());
                     }
                     "quit" => {
                         app.exit(0);
@@ -584,6 +642,10 @@ pub fn run() {
             open_window,
             grab_os_selection,
             quit_app,
+            check_for_updates,
+            install_update_and_relaunch,
+            relaunch_app,
+            reveal_app_location,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sazzle Desktop");

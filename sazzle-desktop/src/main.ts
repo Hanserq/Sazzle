@@ -534,6 +534,31 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
         workspaces,
         editingRing: workshopEditingRing,
         panelSize,
+        look: settings.look,
+        onUpdateLook: async (look) => {
+          settings = await invoke<StoredSettings>("save_settings", { next: { ...settings, look } });
+          renderOrbOnly();
+        },
+        onMoveSlot: async (index, delta) => {
+          const cur = activeWorkspace();
+          const targetR: RingId = cur.mode === "direct" ? "custom" : workshopEditingRing;
+          const base = [...(targetR === "custom"
+            ? (cur.customSlots.length ? cur.customSlots : DEFAULT_SLOTS.custom)
+            : (cur.roomSlots[targetR]?.length ? cur.roomSlots[targetR] : DEFAULT_SLOTS[targetR]))];
+          const dest = index + delta;
+          if (index < 0 || index >= base.length || dest < 0 || dest >= base.length) return;
+          [base[index], base[dest]] = [base[dest], base[index]];
+          const nextState: WorkspacesState = {
+            ...workspaces,
+            workspaces: workspaces.workspaces.map((w) => {
+              if (w.id !== cur.id) return w;
+              if (targetR === "custom") return { ...w, customSlots: base };
+              return { ...w, roomSlots: { ...w.roomSlots, [targetR]: base } };
+            }),
+          };
+          workspaces = await invoke<WorkspacesState>("save_workspaces", { next: nextState });
+          render();
+        },
         onSelectWorkspace: async (id) => {
           workspaces = await invoke<WorkspacesState>("save_workspaces", { next: { ...workspaces, activeId: id } });
           render();

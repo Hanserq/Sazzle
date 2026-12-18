@@ -42,6 +42,7 @@ public final class OrbViewModel: ObservableObject {
     public let grantStore: GrantStore
     public let moduleManager: ModuleManager
     public let summaryEngine: AISummaryEngine
+    public let updateChecker: UpdateChecker
 
     @Published public var isDragging: Bool = false
     @Published public var draggedPaths: [String] = []
@@ -127,13 +128,15 @@ public final class OrbViewModel: ObservableObject {
         historyStore: HistoryStore? = nil,
         grantStore: GrantStore? = nil,
         moduleManager: ModuleManager? = nil,
-        summaryEngine: AISummaryEngine? = nil
+        summaryEngine: AISummaryEngine? = nil,
+        updateChecker: UpdateChecker? = nil
     ) {
         self.settingsStore = settingsStore ?? AppSettingsStore()
         self.historyStore = historyStore ?? HistoryStore()
         self.grantStore = grantStore ?? GrantStore()
         self.moduleManager = moduleManager ?? ModuleManager()
         self.summaryEngine = summaryEngine ?? AISummaryEngine()
+        self.updateChecker = updateChecker ?? UpdateChecker()
 
         self.settingsStore.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -142,6 +145,9 @@ public final class OrbViewModel: ObservableObject {
             self?.objectWillChange.send()
         }.store(in: &cancellables)
         self.summaryEngine.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }.store(in: &cancellables)
+        self.updateChecker.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }.store(in: &cancellables)
     }

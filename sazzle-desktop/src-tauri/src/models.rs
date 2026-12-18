@@ -46,8 +46,12 @@ impl Default for DragShortcut {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct StoredSettings {
     pub resize_id: String,
     pub quality_id: String,
@@ -59,6 +63,10 @@ pub struct StoredSettings {
     pub require_control_drag: bool,
     pub hover_haptics: bool,
     pub conversion_sounds: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_install_updates: bool,
     pub global_hotkey: String,
     pub ai_endpoint: String,
     pub ai_model: String,
@@ -78,6 +86,8 @@ impl Default for StoredSettings {
             require_control_drag: false,
             hover_haptics: false,
             conversion_sounds: false,
+            auto_check_updates: true,
+            auto_install_updates: false,
             global_hotkey: if cfg!(target_os = "macos") {
                 "CommandOrControl+Shift+K".to_string()
             } else {
@@ -391,6 +401,7 @@ pub struct SummaryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapPayload {
+    pub version: String,
     pub os: String,
     pub arch: String,
     pub settings: StoredSettings,

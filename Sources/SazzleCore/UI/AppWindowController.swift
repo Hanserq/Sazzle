@@ -443,6 +443,22 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             orbPanel.orderOut(nil)
             showReadyHint()
         }
+
+        vm.updateChecker.startPeriodicChecks(
+            isAutoCheckEnabled: { [weak self] in
+                self?.vm.settingsStore.stored.autoCheckUpdates ?? true
+            },
+            isAutoInstallEnabled: { [weak self] in
+                self?.vm.settingsStore.stored.autoInstallUpdates ?? false
+            },
+            canAutoInstallNow: { [weak self] in
+                guard let self else { return false }
+                return self.vm.status?.tone != .busy && !self.vm.isSidePanelOpen
+            },
+            onNewReleaseFound: { [weak self] release in
+                self?.presentUpdatePrompt(release)
+            }
+        )
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1096,6 +1112,9 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         menu.addItem(qualParent)
 
         menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Relaunch Sazzle", action: #selector(relaunchApp), keyEquivalent: ""))
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Sazzle", action: #selector(quitApp), keyEquivalent: "q"))
 
         trayMenu = menu
@@ -1340,6 +1359,45 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
 
     @objc private func quitApp() {
         NSApp.terminate(nil)
+    }
+
+    @objc private func checkForUpdates() {
+        vm.updateChecker.checkNow(manual: true) { [weak self] release in
+            self?.presentUpdatePrompt(release)
+        }
+        openSettingsWindow()
+    }
+
+    @objc private func relaunchApp() {
+        UpdateChecker.relaunchCurrentApp()
+    }
+
+    private func presentUpdatePrompt(_ release: SazzleReleaseInfo) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Sazzle v\(release.version) is available"
+        let snippet = release.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        alert.informativeText = snippet.isEmpty
+            ? "You're running v\(vm.updateChecker.currentVersion). Download, verify, and relaunch automatically?"
+            : "Current: v\(vm.updateChecker.currentVersion)\n\n" + String(snippet.prefix(260))
+        if release.downloadURL != nil {
+            alert.addButton(withTitle: "Update & Relaunch")
+            alert.addButton(withTitle: "View Release")
+            alert.addButton(withTitle: "Later")
+            let res = alert.runModal()
+            if res == .alertFirstButtonReturn {
+                vm.updateChecker.installAvailableUpdate()
+            } else if res == .alertSecondButtonReturn {
+                vm.updateChecker.openReleaseDownload()
+            }
+        } else {
+            alert.addButton(withTitle: "Download on GitHub")
+            alert.addButton(withTitle: "Later")
+            if alert.runModal() == .alertFirstButtonReturn {
+                vm.updateChecker.openReleaseDownload()
+            }
+        }
     }
 
     // MARK: - Global Drag Wake & Keyboard Shortcuts

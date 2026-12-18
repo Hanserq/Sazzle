@@ -26,6 +26,8 @@ export interface StoredSettings {
   requireControlDrag: boolean;
   hoverHaptics: boolean;
   conversionSounds: boolean;
+  autoCheckUpdates: boolean;
+  autoInstallUpdates: boolean;
   globalHotkey: string;
   aiEndpoint: string;
   aiModel: string;
@@ -153,6 +155,7 @@ export interface SummaryResponse {
 }
 
 export interface BootstrapPayload {
+  version: string;
   os: string;
   arch: string;
   settings: StoredSettings;
@@ -266,6 +269,16 @@ export interface PhotoEditsPayload {
   adjust: PhotoAdjust;
   selectivePoints: SelectivePoint[];
   healSpots: HealSpot[];
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  downloadUrl: string | null;
+  assetName: string | null;
+  notes: string;
 }
 
 export type SidePanelMode =

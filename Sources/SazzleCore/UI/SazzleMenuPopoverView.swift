@@ -110,6 +110,10 @@ public struct SazzleMenuPopoverView: View {
         VStack(spacing: 12) {
             heroHeader
 
+            if let rel = vm.updateChecker.availableRelease {
+                updateAvailableBanner(release: rel)
+            }
+
             if let st = vm.status, st.tone == .busy {
                 activeJobBanner(status: st)
             }
@@ -232,7 +236,7 @@ public struct SazzleMenuPopoverView: View {
                         .font(.system(size: 14.5, weight: .bold))
                         .foregroundStyle(SazzlePalette.textPrimary)
 
-                    Text("arm64")
+                    Text("v\(vm.updateChecker.currentVersion)")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(SazzlePalette.creamGold)
                         .padding(.horizontal, 6)
@@ -685,6 +689,48 @@ public struct SazzleMenuPopoverView: View {
         }
     }
 
+    private func updateAvailableBanner(release: SazzleReleaseInfo) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(SazzlePalette.creamGold)
+                Text("Sazzle v\(release.version) Ready")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(SazzlePalette.textPrimary)
+                Spacer()
+                Button(popoverUpdateButtonTitle) {
+                    vm.updateChecker.installAvailableUpdate()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(SazzlePalette.activeGradient))
+            }
+            if case .downloading(let progress) = vm.updateChecker.installState {
+                ProgressView(value: progress).tint(SazzlePalette.creamGold)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(SazzlePalette.creamGold.opacity(0.12))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(SazzlePalette.creamGold.opacity(0.4), lineWidth: 1))
+        )
+    }
+
+    private var popoverUpdateButtonTitle: String {
+        switch vm.updateChecker.installState {
+        case .idle: return "Update & Relaunch"
+        case .downloading(let p): return "\(Int((p * 100).rounded()))%"
+        case .installing: return "Installing…"
+        case .failed: return "Retry"
+        }
+    }
+
     // MARK: - Footer
 
     private var footerBar: some View {
@@ -693,12 +739,9 @@ public struct SazzleMenuPopoverView: View {
                 onClosePopover()
                 onOpenSettings()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "gearshape.fill")
                     Text("Settings")
-                    Text("⌘,")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(SazzlePalette.textSecondary)
                 }
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(SazzlePalette.textPrimary)
@@ -713,15 +756,49 @@ public struct SazzleMenuPopoverView: View {
             .buttonStyle(.plain)
 
             Button {
+                vm.updateChecker.checkNow(manual: true) { release in
+                    vm.onToast?(ToastPayload(
+                        tone: .info,
+                        title: "Update v\(release.version) available",
+                        headline: "Open Settings → Updates & About to install",
+                        stat: "v\(release.version)",
+                        lines: [],
+                        moreCount: 0,
+                        gains: [],
+                        risks: [],
+                        footer: nil,
+                        outputs: []
+                    ))
+                }
+                onClosePopover()
+                onOpenSettings()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text("Updates")
+                }
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(SazzlePalette.creamGold)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(SazzlePalette.cardBg)
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(SazzlePalette.creamGold.opacity(0.28), lineWidth: 1))
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
                 onQuit()
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "power")
                     Text("Quit")
                 }
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(SazzlePalette.blush)
-                .frame(width: 96)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)

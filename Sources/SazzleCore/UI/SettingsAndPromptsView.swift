@@ -9,7 +9,7 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
     case modules = "AI & Modules"
     case workspaces = "Workspaces"
     case shortcuts = "Shortcuts"
-    case about = "About & MIT"
+    case about = "Updates & About"
 
     var id: String { rawValue }
 
@@ -159,8 +159,51 @@ public struct SettingsAndModulesView: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.bottom, 16)
+                .padding(.bottom, 8)
             }
+
+            Divider().background(Color.white.opacity(0.06))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(vm.updateChecker.availableRelease != nil ? SazzlePalette.rosePink : SazzlePalette.creamGold)
+                        .frame(width: 6, height: 6)
+                    Text("v\(vm.updateChecker.currentVersion)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(SazzlePalette.textPrimary)
+                    Spacer()
+                    if let rel = vm.updateChecker.availableRelease {
+                        Text("v\(rel.version)")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(SazzlePalette.activeGradient))
+                    }
+                }
+                Button {
+                    selection = .about
+                    vm.updateChecker.checkNow(manual: true)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(vm.updateChecker.availableRelease != nil ? "Update Available" : "Check for Updates")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(SazzlePalette.blush)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(SazzlePalette.blushFill)
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(SazzlePalette.blushBorder, lineWidth: 1))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(12)
         }
         .frame(width: 224)
         .background(SazzlePalette.sidebarBg)
@@ -176,6 +219,19 @@ public struct SettingsAndModulesView: View {
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(SazzlePalette.textPrimary)
                     Spacer()
+                    if let rel = vm.updateChecker.availableRelease {
+                        Button {
+                            selection = .about
+                        } label: {
+                            Text("Update v\(rel.version)")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(SazzlePalette.activeGradient))
+                        }
+                        .buttonStyle(.plain)
+                    }
                     Text("Apple Silicon · arm64")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(SazzlePalette.creamGold)
@@ -401,7 +457,8 @@ public struct SettingsAndModulesView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(SazzlePalette.textPrimary)
 
-                    HStack(spacing: 12) {
+                    let cols = [GridItem(.adaptive(minimum: 118), spacing: 10)]
+                    LazyVGrid(columns: cols, spacing: 10) {
                         themePreviewCard(
                             id: "rose-gold",
                             title: "Rose Gold",
@@ -423,9 +480,37 @@ public struct SettingsAndModulesView: View {
                             accent: .white,
                             secondary: Color.white.opacity(0.6)
                         )
+                        themePreviewCard(
+                            id: "ocean",
+                            title: "Ocean Glass",
+                            bg: LinearGradient(colors: [Color(red: 0.07, green: 0.14, blue: 0.22), Color(red: 0.05, green: 0.09, blue: 0.15)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            accent: Color(red: 0.36, green: 0.78, blue: 0.98),
+                            secondary: Color.white.opacity(0.75)
+                        )
+                        themePreviewCard(
+                            id: "violet",
+                            title: "Royal Violet",
+                            bg: LinearGradient(colors: [Color(red: 0.16, green: 0.10, blue: 0.24), Color(red: 0.09, green: 0.06, blue: 0.15)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            accent: Color(red: 0.76, green: 0.56, blue: 1.0),
+                            secondary: SazzlePalette.blush
+                        )
+                        themePreviewCard(
+                            id: "sunset",
+                            title: "Warm Sunset",
+                            bg: LinearGradient(colors: [Color(red: 0.22, green: 0.11, blue: 0.07), Color(red: 0.13, green: 0.07, blue: 0.08)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            accent: Color(red: 1.0, green: 0.58, blue: 0.32),
+                            secondary: SazzlePalette.creamGold
+                        )
+                        themePreviewCard(
+                            id: "forest",
+                            title: "Emerald Mint",
+                            bg: LinearGradient(colors: [Color(red: 0.07, green: 0.17, blue: 0.12), Color(red: 0.05, green: 0.10, blue: 0.08)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            accent: Color(red: 0.45, green: 0.92, blue: 0.68),
+                            secondary: .white.opacity(0.75)
+                        )
                     }
 
-                    Text("All 7 ring themes (including Ocean, Violet, Sunset, Forest) are also customizable anytime inside Ring Workshop.")
+                    Text("Customize hues further or open Ring Workshop for slice-by-slice configuration.")
                         .font(.system(size: 11))
                         .foregroundStyle(SazzlePalette.textSecondary)
                 }
@@ -729,23 +814,157 @@ public struct SettingsAndModulesView: View {
     private var aboutPane: some View {
         VStack(spacing: 14) {
             VorssaintSectionCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Sazzle (Apple Silicon Native · arm64)")
-                        .font(.system(size: 14.5, weight: .bold))
-                        .foregroundStyle(SazzlePalette.textPrimary)
-                    Text("Native SwiftUI + AppKit conversion orb inspired by wcksnrdn/flipfile (MIT License). Compiled exclusively for Apple Silicon arm64 (~3.4 MB bundle) with zero upfront AI bloat.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(SazzlePalette.textSecondary)
-                    rowDivider
-                    Text("Why Sazzle Is ~3.1 MB Instead of ~600–700 MB")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(SazzlePalette.creamGold)
-                    Text("• Single-architecture arm64 binary without x86_64 universal fat slice\n• Real macOS NSGlassEffectView & AppKit without Chromium/WebView runtime overhead\n• Built-in ImageIO, CoreImage, AVFoundation, PDFKit, Vision, Speech & FoundationModels\n• Optional heavy Core ML upscalers, Whisper & 7zz download only on first use with SHA-256 checks")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(SazzlePalette.textSecondary)
+                HStack(spacing: 12) {
+                    VorssaintIconTile("circle.hexagongrid.fill", tint: SazzlePalette.rosePink)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sazzle v\(vm.updateChecker.currentVersion) (Apple Silicon · arm64)")
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundStyle(SazzlePalette.textPrimary)
+                        Text("100% local SwiftUI + AppKit conversion orb & studios · MIT License")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SazzlePalette.creamGold)
+                    }
+                    Spacer()
                 }
                 .padding(14)
             }
+
+            VorssaintSectionCard {
+                VStack(spacing: 0) {
+                    toggleRow(
+                        icon: "arrow.triangle.2.circlepath",
+                        tint: SazzlePalette.rosePink,
+                        title: "Check for updates automatically",
+                        subtitle: "Checks GitHub Releases weekly; Off = only when you click Check Now.",
+                        isOn: preference(\.autoCheckUpdates)
+                    )
+                    rowDivider
+                    toggleRow(
+                        icon: "sparkles.rectangle.stack",
+                        tint: SazzlePalette.creamGold,
+                        title: "Auto-install & relaunch when idle",
+                        subtitle: "Automatically downloads verified .zip releases, swaps Sazzle.app, and relaunches.",
+                        isOn: preference(\.autoInstallUpdates)
+                    )
+                    rowDivider
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Text(updateStatusText)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(vm.updateChecker.availableRelease != nil ? SazzlePalette.blush : SazzlePalette.textSecondary)
+                            Spacer()
+                            if vm.updateChecker.availableRelease != nil {
+                                Button(installButtonLabel) {
+                                    vm.updateChecker.installAvailableUpdate()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(SazzlePalette.activeGradient))
+                            }
+                            Button("Check Now") {
+                                vm.updateChecker.checkNow(manual: true)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(SazzlePalette.blush)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.08)))
+                        }
+                        if case .downloading(let progress) = vm.updateChecker.installState {
+                            ProgressView(value: progress)
+                                .tint(SazzlePalette.rosePink)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+
+            VorssaintSectionCard {
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        VorssaintIconTile("app.badge.checkmark", tint: SazzlePalette.blush)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("App Bundle & Lifecycle")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(SazzlePalette.textPrimary)
+                            Text("Reveal Sazzle.app in Finder or trigger a clean relaunch anytime.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(SazzlePalette.textSecondary)
+                        }
+                        Spacer()
+                        Button("Reveal") {
+                            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(SazzlePalette.textPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.08)))
+
+                        Button("Relaunch") {
+                            UpdateChecker.relaunchCurrentApp()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(SazzlePalette.activeGradient))
+                    }
+                    .padding(14)
+                    rowDivider
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Why Native Swift is ~5 MB on Apple Silicon")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SazzlePalette.creamGold)
+                        Text("Built directly with AppKit, SwiftUI, CoreImage, PDFKit, AVFoundation & Vision without bundled Chromium overhead; optional FFmpeg/Whisper/7zz download on first use with SHA-256 verification.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SazzlePalette.textSecondary)
+                    }
+                    .padding(14)
+                }
+            }
+        }
+    }
+
+    private var installButtonLabel: String {
+        switch vm.updateChecker.installState {
+        case .idle:
+            return "Update & Relaunch"
+        case .downloading(let p):
+            return "Downloading \(Int((p * 100).rounded()))%…"
+        case .installing:
+            return "Installing…"
+        case .failed:
+            return "Retry Update"
+        }
+    }
+
+    private var updateStatusText: String {
+        if case .failed(let msg) = vm.updateChecker.installState {
+            return "Update error: \(msg)"
+        }
+        switch vm.updateChecker.status {
+        case .idle:
+            if let last = vm.updateChecker.lastCheckDate {
+                let fmt = RelativeDateTimeFormatter()
+                fmt.unitsStyle = .short
+                return "Last checked \(fmt.localizedString(for: last, relativeTo: Date()))"
+            }
+            return "Checks GitHub Releases (v\(vm.updateChecker.currentVersion))"
+        case .checking:
+            return "Checking GitHub Releases…"
+        case .upToDate(let v):
+            return "You're up to date (v\(v))"
+        case .updateAvailable(let rel):
+            return "New version v\(rel.version) available"
+        case .failed(let msg):
+            return "Check failed: \(msg)"
         }
     }
 

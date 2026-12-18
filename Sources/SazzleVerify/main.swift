@@ -1481,6 +1481,27 @@ struct SazzleVerifyRunner {
             try check(!leftovers.contains(where: { $0.hasPrefix(".sazzle-vup-") }), "temp partial mp4 must be deleted on cancel")
         }
 
+        await runTest("In-app auto-updater semver, HTTPS allowlist, schedule & asset selection") {
+            try check(UpdateScheduleLogic.normalizeVersionTag("v1.0.2") == "1.0.2", "normalize v tag")
+            try check(UpdateScheduleLogic.isNewerVersion("v1.0.2", than: "1.0.1"), "1.0.2 > 1.0.1")
+            try check(!UpdateScheduleLogic.isNewerVersion("v1.0.1", than: "1.0.1"), "equal version not newer")
+            try check(!UpdateScheduleLogic.shouldRunScheduledCheck(autoEnabled: false, lastCheck: nil), "disabled check skipped")
+            try check(UpdateScheduleLogic.shouldRunScheduledCheck(autoEnabled: true, lastCheck: nil), "first run triggers")
+            try check(!UpdateScheduleLogic.shouldRunScheduledCheck(autoEnabled: true, lastCheck: Date()), "recent check skipped")
+            try check(UpdateScheduleLogic.isAllowedAssetURL(URL(string: "https://github.com/Hanserq/Sazzle/releases/download/v1.0.2/Sazzle-macOS-arm64.zip")!), "github HTTPS allowed")
+            try check(!UpdateScheduleLogic.isAllowedAssetURL(URL(string: "http://evil.com/x.zip")!), "non-HTTPS/non-github rejected")
+
+            let picked = UpdateScheduleLogic.selectPreferredZipAsset(
+                from: [
+                    (name: "Sazzle-windows-x64-portable.zip", url: URL(string: "https://github.com/Hanserq/Sazzle/releases/download/v1.0.2/win.zip")!),
+                    (name: "Sazzle-macos-x64.zip", url: URL(string: "https://github.com/Hanserq/Sazzle/releases/download/v1.0.2/x64.zip")!),
+                    (name: "Sazzle-macOS-arm64.zip", url: URL(string: "https://github.com/Hanserq/Sazzle/releases/download/v1.0.2/arm64.zip")!)
+                ],
+                isArm64: true
+            )
+            try check(picked?.name == "Sazzle-macOS-arm64.zip", "arm64 zip selected cleanly, got \(picked?.name ?? "nil")")
+        }
+
         print("\nALL \(passed) VERIFICATION SUITES PASSED")
     }
 }
