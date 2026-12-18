@@ -198,7 +198,13 @@ struct SazzleVerifyRunner {
                 let studio = try PDFStudio(source: url)
                 let page = studio.document.page(at: 0)!
                 guard let block = try studio.paragraph(on: page, at: CGPoint(x: 98, y: 103)) else { throw CocoaError(.fileReadUnknown) }
-                try check(block.text.string == "Hello world neighbor second line", "paragraph includes both lines: \(block.text.string)")
+                try check(block.text.string == "Hello world neighbor\nsecond line", "paragraph includes both lines: \(block.text.string)")
+                let area = CGRect(x: 42, y: 75, width: 170, height: 44)
+                try studio.moveRegion(area, on: page, to: area.offsetBy(dx: 80, dy: 50), textOnly: true)
+                let moved = studio.document.page(at: 0)!
+                let hits = studio.document.findString("world", withOptions: [])
+                try check(hits.count == 1 && hits[0].bounds(for: moved).minY > 135, "move searchable paragraph once")
+                studio.undo()
                 let edited = NSMutableAttributedString(attributedString: block.text)
                 edited.replaceCharacters(in: NSRange(location: 6, length: 5), with: "Earth and our lovely")
                 try studio.replace(block, with: edited)
@@ -216,6 +222,61 @@ struct SazzleVerifyRunner {
                 try check(label.text.string == "Submitted to" && font?.pointSize == 13 && font?.fontName == "Helvetica-Bold", "full label with original weight and size")
                 try check(!hasImages && output.contains("Submitted to") && output.contains("second"), "vector page and neighboring label survive: \(output)")
                 try check(output.contains("Earth") && !output.contains("world") && output.contains("neighbor") && output.contains("Hello"), "searchable replacement: \\(output)")
+                let long = NSAttributedString(string: String(repeating: "More\n", count: 34) + "Last",
+                                              attributes: label.text.attributes(at: 0, effectiveRange: nil))
+                try studio.replace(label, with: long)
+                let flowed = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                try check(flowed.pageCount >= 3 && flowed.page(at: flowed.pageCount - 1)?.string?.contains("Earth") == true &&
+                          flowed.string?.contains("Last") == true, "continuations preserve following text")
+                studio.undo()
+                try check(studio.document.pageCount == 1, "undo all continuation pages")
+                studio.redo()
+                try check(studio.document.pageCount == flowed.pageCount, "redo reflow")
+            }
+        }
+        await runTest("Cover captions preserve breaks and push the following line down") {
+            try await MainActor.run {
+                let url = dir.appendingPathComponent("cover.pdf")
+                var box = CGRect(x: 0, y: 0, width: 440, height: 320)
+                let context = CGContext(url as CFURL, mediaBox: &box, nil)!
+                context.beginPDFPage(nil)
+                let captions = ["Rakhib Khan", "B.Tech CSE – 5th Semester", "Rayat Bahra University (Sunstone)"]
+                for (index, caption) in captions.enumerated() {
+                    context.textPosition = CGPoint(x: 24, y: 270 - index * 22)
+                    let font = NSFont(name: index == 0 ? "Helvetica-Bold" : "Helvetica", size: 16)!
+                    CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: caption, attributes: [.font: font])), context)
+                }
+                context.endPDFPage()
+                context.closePDF()
+                let studio = try PDFStudio(source: url)
+                let page = studio.document.page(at: 0)!
+                for y in [252, 230] {
+                    let block = try studio.paragraph(on: page, at: CGPoint(x: 55, y: y))
+                    try check(block?.text.string == captions.dropFirst().joined(separator: "\n"), "both clicks preserve cover layout")
+                }
+                guard let heading = try studio.paragraph(on: page, at: CGPoint(x: 55, y: 274)) else { throw CocoaError(.fileReadUnknown) }
+                let text = NSAttributedString(string: "Rakhib Khan\nStudent", attributes: heading.text.attributes(at: 0, effectiveRange: nil))
+                try studio.replace(heading, with: text)
+                let saved = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                let hits = saved.findString("Rayat", withOptions: [])
+                try check(hits.count == 1 && hits[0].bounds(for: saved.page(at: 0)!).midY < 220, "university moves down once")
+            }
+        }
+        await runTest("Fillable PDF templates retain entered values after export") {
+            try await MainActor.run {
+                let studio = try PDFStudio(source: dir.appendingPathComponent("words.pdf"))
+                for template in PDFFormTemplate.allCases {
+                    let page = try template.makePage()
+                    studio.insert([page], at: studio.document.pageCount)
+                    guard let field = page.annotations.first else { throw CocoaError(.fileReadUnknown) }
+                    field.widgetStringValue = "Sample"
+                }
+                let saved = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                try check(saved.pageCount == 4, "three forms inserted")
+                for index in 1..<saved.pageCount {
+                    try check(saved.page(at: index)?.annotations.contains { $0.widgetStringValue == "Sample" } == true,
+                              "saved field on form \(index)")
+                }
             }
         }
         await runTest("Scanned PDF Vision OCR, editing and searchable save") {

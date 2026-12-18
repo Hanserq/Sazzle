@@ -157,10 +157,74 @@ public final class PDFStudio: ObservableObject {
         return try PDFParagraph.at(point, on: page)
     }
 
+    /// Move a rectangular piece of page artwork. Keep text outside the
+    /// selection out of the translated layer so searches don't find duplicates.
+    public func moveRegion(_ rect: CGRect, on page: PDFPage, to destination: CGRect, textOnly: Bool) throws {
+        guard document.allowsDocumentChanges, page.rotation == 0, !rect.isEmpty,
+              page.pageRef != nil else { throw PDFVectorPage.failure("Move requires an upright, editable page.") }
+        let all = page.numberOfCharacters == 0 ? nil : page.selection(for: NSRange(location: 0, length: page.numberOfCharacters))
+        let lines = (all?.selectionsByLine() ?? []).map { $0.bounds(for: page) }.filter { !$0.isEmpty }
+        let selected = lines.filter { rect.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+        if !textOnly && lines.contains(where: { line in
+            let overlap = rect.intersection(line)
+            return overlap.width > 1 && overlap.height > 1 && !rect.insetBy(dx: -1, dy: -1).contains(line)
+        }) {
+            throw PDFVectorPage.failure("Include the whole text line in the region to avoid cutting off letters.")
+        }
+        let rest = lines.filter { !selected.contains($0) }
+        let base = selected.isEmpty ? page : try PDFVectorPage.removing(selected, from: page).0
+        let piece = rest.isEmpty ? page : try PDFVectorPage.removing(rest, from: page).0
+        guard let baseRef = base.pageRef, let pieceRef = piece.pageRef else { throw CocoaError(.fileReadUnknown) }
+        let media = page.bounds(for: .mediaBox)
+        let data = try PDFVectorPage.write(media) { context in
+            context.saveGState()
+            if !textOnly {
+                context.addRect(media)
+                context.addRect(rect)
+                context.clip(using: .evenOdd)
+            }
+            context.drawPDFPage(baseRef)
+            context.restoreGState()
+            context.translateBy(x: destination.minX - rect.minX, y: destination.minY - rect.minY)
+            context.clip(to: rect)
+            context.drawPDFPage(pieceRef)
+        }
+        let target = try PDFVectorPage.page(data)
+        let moved = page.annotations.filter { rect.contains($0.bounds) }
+        try swapPage(page, with: target, moving: moved,
+                     delta: CGSize(width: destination.minX - rect.minX, height: destination.minY - rect.minY))
+    }
+
     public func replace(_ paragraph: PDFParagraph, with text: NSAttributedString) throws {
         guard document.allowsDocumentChanges else { throw CocoaError(.fileWriteNoPermission) }
         if text.string == paragraph.text.string { return }
-        try swapPage(paragraph.source, with: paragraph.render(text))
+        let (pages, placements) = try paragraph.render(text)
+        let doc = document
+        let source = paragraph.source
+        let index = doc.index(for: source)
+        guard index < doc.pageCount, pages.count == 1 || doc.allowsDocumentAssembly else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let marks = source.annotations.map { mark in
+            (mark, mark.bounds, placements.first { $0.box.intersects(mark.bounds) })
+        }
+        commit({
+            for (mark, rect, target) in marks {
+                source.removeAnnotation(mark)
+                mark.bounds = rect.offsetBy(dx: 0, dy: target?.dy ?? 0)
+                pages[target?.page ?? 0].addAnnotation(mark)
+            }
+            for (offset, page) in pages.enumerated() { doc.insert(page, at: index + offset) }
+            doc.removePage(at: index + pages.count)
+        }, undo: {
+            for (mark, rect, target) in marks {
+                pages[target?.page ?? 0].removeAnnotation(mark)
+                mark.bounds = rect
+                source.addAnnotation(mark)
+            }
+            doc.insert(source, at: index)
+            for _ in pages { doc.removePage(at: index + 1) }
+        })
     }
 
     /// Work one scan at a time. Only the Vision input is a bitmap. The original
@@ -207,7 +271,8 @@ public final class PDFStudio: ObservableObject {
         return count
     }
 
-    private func swapPage(_ page: PDFPage, with updated: PDFPage) throws {
+    private func swapPage(_ page: PDFPage, with updated: PDFPage,
+                          moving: [PDFAnnotation] = [], delta: CGSize = .zero) throws {
         updated.rotation = page.rotation
         updated.setBounds(page.bounds(for: .cropBox), for: .cropBox)
         let doc = document
@@ -216,6 +281,10 @@ public final class PDFStudio: ObservableObject {
         func swap(_ from: PDFPage, _ to: PDFPage) {
             for annotation in from.annotations {
                 from.removeAnnotation(annotation)
+                if moving.contains(where: { $0 === annotation }) {
+                    let sign: CGFloat = from === page ? 1 : -1
+                    annotation.bounds = annotation.bounds.offsetBy(dx: sign * delta.width, dy: sign * delta.height)
+                }
                 to.addAnnotation(annotation)
             }
             doc.insert(to, at: index)

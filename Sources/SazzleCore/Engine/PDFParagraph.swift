@@ -1,8 +1,7 @@
 import AppKit
 import PDFKit
 
-/// PDF lines are positioned independently. Infer a local text column and
-/// preserve explicit breaks for short, centred lines such as cover captions.
+/// Preserve every positioned line break when opening a local text column.
 @MainActor
 public struct PDFParagraph {
     public let text: NSAttributedString
@@ -11,7 +10,7 @@ public struct PDFParagraph {
     let background: PDFPage
     let scanRects: [CGRect]
     let lineRects: [CGRect]
-    let maxHeight: CGFloat
+    let following: [(CGRect, NSAttributedString)]
 
     private struct Line {
         let range: NSRange
@@ -19,7 +18,7 @@ public struct PDFParagraph {
         let font: NSFont
     }
 
-    static func at(_ point: CGPoint, on page: PDFPage) throws -> PDFParagraph? {
+    static func at(_ point: CGPoint, on page: PDFPage, singleLine: Bool = false) throws -> PDFParagraph? {
         guard page.numberOfCharacters > 0,
               let all = page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)),
               let attributed = page.attributedString else { return nil }
@@ -54,7 +53,7 @@ public struct PDFParagraph {
             let em = a.font.pointSize
             let gap = a.box.midY - b.box.midY
             let sameColumn = abs(a.box.minX - b.box.minX) < 1.6 * em || abs(a.box.midX - b.box.midX) < em
-            return sameColumn && gap > 0.65 * em && gap < 1.68 * em &&
+            return !singleLine && sameColumn && gap > 0.65 * em && gap < 1.68 * em &&
                 abs(b.font.pointSize - em) < 0.15 * em &&
                 NSFontManager.shared.traits(of: a.font).contains(.boldFontMask) == NSFontManager.shared.traits(of: b.font).contains(.boldFontMask)
         }
@@ -80,13 +79,16 @@ public struct PDFParagraph {
             attributed.enumerateAttributes(in: line.range) { attrs, range, _ in
                 let font = style(range.location, line.box.height)
                 let color = attrs[.foregroundColor] as? NSColor ?? .black
-                piece.setAttributes([.font: font, .foregroundColor: color, .paragraphStyle: paragraph],
+                var run = attrs
+                run[.font] = font
+                run[.foregroundColor] = color
+                run[.paragraphStyle] = paragraph
+                piece.setAttributes(run,
                                     range: NSRange(location: range.location - line.range.location, length: range.length))
             }
             width = max(width, piece.size().width)
             if i > start {
-                let separator = centered || lines[i - 1].box.width < bounds.width * 0.68 ? "\n" : " "
-                text.append(NSAttributedString(string: separator, attributes: piece.attributes(at: 0, effectiveRange: nil)))
+                text.append(NSAttributedString(string: "\n", attributes: piece.attributes(at: 0, effectiveRange: nil)))
             }
             text.append(piece)
         }
@@ -97,8 +99,11 @@ public struct PDFParagraph {
         width = min(width + 1, centered ? 2 * min(bounds.midX - sheet.minX, right - bounds.midX) : right - bounds.minX)
         let x = centered ? bounds.midX - width / 2 : bounds.minX
         let top = bounds.maxY + (step - lines[start].box.height) / 2
-        let bottom = other.filter { $0.maxY <= bounds.minY && $0.maxX > x && $0.minX < x + width }
-            .map(\.maxY).max() ?? sheet.minY
+        let following = lines.filter {
+            $0.box.maxY <= bounds.minY && $0.box.maxX > x && $0.box.minX < x + width
+        }.sorted { $0.box.maxY > $1.box.maxY }.map {
+            ($0.box, attributed.attributedSubstring(from: $0.range))
+        }
         guard width > 1 else { return nil }
         let (background, masks) = try PDFVectorPage.removing(boxes, from: page)
         // Refuse edits that would also remove a neighboring column or caption.
@@ -112,7 +117,7 @@ public struct PDFParagraph {
         return PDFParagraph(text: text, frame: CGRect(x: x, y: top - step * CGFloat(group.count),
                             width: width, height: step * CGFloat(group.count)), source: page,
                             background: background, scanRects: masks, lineRects: boxes,
-                            maxHeight: max(top - bottom, step * CGFloat(group.count)))
+                            following: following)
     }
 
     func drawBackground(_ context: CGContext) {
@@ -121,7 +126,13 @@ public struct PDFParagraph {
         for rect in scanRects { context.fill(rect) }
     }
 
-    func render(_ value: NSAttributedString) throws -> PDFPage {
+    struct Placement {
+        let box: CGRect
+        let page: Int
+        let dy: CGFloat
+    }
+
+    func render(_ value: NSAttributedString, preview: Bool = false) throws -> ([PDFPage], [Placement]) {
         let storage = NSTextStorage(attributedString: value)
         let layout = NSLayoutManager()
         let container = NSTextContainer(size: CGSize(width: frame.width, height: .greatestFiniteMagnitude))
@@ -129,18 +140,85 @@ public struct PDFParagraph {
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
         layout.ensureLayout(for: container)
-        guard layout.usedRect(for: container).maxY <= maxHeight + 1 else {
-            throw PDFVectorPage.failure("This paragraph would overlap the text below or run off the page. Shorten it before applying.")
+        let sheet = source.bounds(for: .cropBox)
+        let margin = min(30, sheet.height * 0.05)
+        var page = 0
+        var top = frame.maxY
+        var previous: CGFloat = 0
+        var chunks: [[(NSRange, CGFloat)]] = [[]]
+        var placements: [Placement] = []
+        func fit(_ height: CGFloat) {
+            let bottom = page == 0 ? min(frame.minY, sheet.minY + margin) : sheet.minY + margin
+            if top - height < max(sheet.minY, bottom) - 0.5 {
+                page += 1
+                chunks.append([])
+                top = sheet.maxY - margin
+            }
         }
-        let data = try PDFVectorPage.write(source.bounds(for: .mediaBox)) { context in
-            drawBackground(context)
-            context.translateBy(x: frame.minX, y: frame.maxY)
-            context.scaleBy(x: 1, y: -1)
-            NSGraphicsContext.saveGraphicsState()
-            defer { NSGraphicsContext.restoreGraphicsState() }
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-            layout.drawGlyphs(forGlyphRange: layout.glyphRange(for: container), at: .zero)
+        layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) { rect, _, _, range, _ in
+            top -= rect.minY - previous
+            fit(rect.height)
+            chunks[page].append((range, top + rect.minY))
+            previous = rect.maxY
+            top -= rect.height
         }
-        return try PDFVectorPage.page(data)
+        if value.string.last == "\n", layout.extraLineFragmentRect.height > 0 {
+            let height = layout.extraLineFragmentRect.height
+            fit(height)
+            top -= height
+            previous += height
+        }
+        if page > 0 || previous > frame.height + 1 {
+            var baseline = frame.minY
+            var offset: CGFloat = 0
+            for (box, _) in following {
+                if box.maxY <= baseline + 1 || placements.isEmpty {
+                    top -= max(0, baseline - box.maxY)
+                    fit(box.height)
+                    offset = top - box.maxY
+                    top -= box.height
+                    baseline = box.minY
+                }
+                placements.append(Placement(box: box, page: page, dy: offset))
+            }
+        }
+        var base = background
+        var masks = scanRects
+        if !placements.isEmpty {
+            (base, masks) = try PDFVectorPage.removing(lineRects + placements.map(\.box), from: source)
+        }
+        let pages = try chunks.indices.prefix(preview ? 1 : chunks.count).map { index -> PDFPage in
+            let data = try PDFVectorPage.write(source.bounds(for: .mediaBox)) { context in
+                if index == 0 {
+                    if let original = base.pageRef { context.drawPDFPage(original) }
+                    context.setFillColor(NSColor.white.cgColor)
+                    for rect in masks { context.fill(rect) }
+                }
+                for (placement, item) in zip(placements, following) where placement.page == index {
+                    let line = CTLineCreateWithAttributedString(item.1)
+                    var descent: CGFloat = 0
+                    let width = CTLineGetTypographicBounds(line, nil, &descent, nil)
+                    context.saveGState()
+                    context.translateBy(x: placement.box.minX, y: placement.box.minY + placement.dy + descent)
+                    context.textMatrix = .identity
+                    context.textPosition = .zero
+                    if width > 0 { context.scaleBy(x: placement.box.width / width, y: 1) }
+                    CTLineDraw(line, context)
+                    context.restoreGState()
+                }
+                context.translateBy(x: frame.minX, y: 0)
+                context.scaleBy(x: 1, y: -1)
+                NSGraphicsContext.saveGraphicsState()
+                defer { NSGraphicsContext.restoreGraphicsState() }
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+                for (range, origin) in chunks[index] {
+                    layout.drawGlyphs(forGlyphRange: range, at: CGPoint(x: 0, y: -origin))
+                }
+            }
+            let result = try PDFVectorPage.page(data)
+            result.setBounds(sheet, for: .cropBox)
+            return result
+        }
+        return (pages, placements)
     }
 }

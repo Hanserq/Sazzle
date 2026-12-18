@@ -454,7 +454,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
 
         orbPanel = OrbPanel(
             contentRect: NSRect(origin: origin, size: initialSize),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless, .nonactivatingPanel, .miniaturizable],
             backing: .buffered,
             defer: false
         )
@@ -464,7 +464,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         orbPanel.hidesOnDeactivate = false
         orbPanel.sharingType = .readOnly
         orbPanel.isMovableByWindowBackground = true
-        orbPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        orbPanel.collectionBehavior = [.managed, .fullScreenAuxiliary]
 
         let root = DropHostView(frame: NSRect(origin: .zero, size: initialSize))
         root.autoresizingMask = [.width, .height]
@@ -567,7 +567,40 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             .store(in: &cancellables)
     }
 
+    private var progressPanel: NSPanel?
+
     private func updateMenuBarProgressIndicator(status: CoreStatus?) {
+        if let status, status.tone == .busy, let screen = orbPanel.screen ?? NSScreen.main,
+           let left = screen.auxiliaryTopLeftArea, left.width > 120 {
+            let target = NSRect(x: left.maxX - 106, y: left.midY - 10, width: 82, height: 20)
+            if progressPanel == nil {
+                let start = NSRect(x: orbPanel.frame.midX - 41, y: orbPanel.frame.midY, width: 82, height: 20)
+                let panel = NSPanel(contentRect: start, styleMask: [.borderless, .nonactivatingPanel],
+                                    backing: .buffered, defer: false)
+                panel.isOpaque = false
+                panel.backgroundColor = .clear
+                panel.ignoresMouseEvents = true
+                panel.hidesOnDeactivate = false
+                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+                panel.level = .statusBar
+                panel.orderFrontRegardless()
+                progressPanel = panel
+                NSAnimationContext.runAnimationGroup { animation in
+                    animation.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.38
+                    animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().setFrame(target, display: true)
+                }
+            }
+            let value = min(1, max(0, status.progress ?? 0))
+            progressPanel?.contentView = NSHostingView(rootView:
+                HStack(spacing: 5) {
+                    ProgressView(value: value).frame(width: 38).tint(.mint)
+                    Text("\(Int(value * 100))%").font(.system(size: 10, weight: .semibold).monospacedDigit())
+                }.foregroundStyle(.white).frame(width: 82, height: 20).background(.black, in: Capsule()))
+            return
+        }
+        progressPanel?.orderOut(nil)
+        progressPanel = nil
         guard let btn = statusItem?.button else { return }
         if let status, status.tone == .busy {
             let pct = Int(((status.progress ?? 0) * 100).rounded())
@@ -1039,6 +1072,7 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     @objc private func toggleOrb() {
+        if orbPanel.isMiniaturized { orbPanel.deminiaturize(nil); return }
         if isOrbPresented {
             hideOrb()
         } else {

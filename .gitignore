@@ -3,3 +3,8 @@
 dist/
 .DS_Store
 *.xcuserdata
+
+# Local build products left by the cross-platform checkout
+/sazzle-desktop/node_modules/
+/sazzle-desktop/src-tauri/target/
+/sazzle-desktop/src-tauri/gen/

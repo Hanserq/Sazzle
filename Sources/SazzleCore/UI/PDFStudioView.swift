@@ -47,11 +47,14 @@ struct PDFStudioView: View {
 }
 
 private enum PDFTool: String, CaseIterable {
-    case select = "Select", move = "Move", text = "Text", note = "Note", pen = "Draw"
+    case select = "Select", highlight = "Highlight", region = "Region", cell = "Field", move = "Move", text = "Text", note = "Note", pen = "Draw"
     case box = "Box", oval = "Oval", check = "Check", date = "Date", sign = "Sign", erase = "Erase"
 
     var icon: String {
         switch self {
+        case .highlight: "highlighter"
+        case .region: "rectangle.dashed"
+        case .cell: "rectangle.and.pencil.and.ellipsis"
         case .select: "cursorarrow"
         case .move: "arrow.up.and.down.and.arrow.left.and.right"
         case .text: "textformat"
@@ -69,7 +72,10 @@ private enum PDFTool: String, CaseIterable {
     var hint: String {
         switch self {
         case .select: "Click text to edit · Drag to select · ⌘Return applies · Esc cancels"
-        case .move: "Drag a mark to move it. Click added text or a note to edit it."
+        case .highlight: "Drag across text to highlight it."
+        case .region: "Draw around a logo, cell or line, then drag inside the outline to move it."
+        case .cell: "Drag a fillable field inside a blank cell. Use Select to type."
+        case .move: "Drag a paragraph or mark · Hold Option for one line · Region moves artwork"
         case .erase: "Click a mark to remove it."
         case .pen: "Drag to draw."
         case .box, .oval: "Drag across the page to draw a shape."
@@ -136,6 +142,9 @@ private struct PDFWorkspace: View {
                 }
             }
         }
+        .onAppear {
+            if doc.allowsDocumentChanges { recognize(all: true, automatic: true) }
+        }
         .onDisappear { ocrTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged, object: canvas)) { _ in
             if let current = canvas.currentPage {
@@ -163,6 +172,8 @@ private struct PDFWorkspace: View {
 
     private var header: some View {
         HStack(spacing: 14) {
+            Button { canvas.window?.miniaturize(nil) } label: { Image(systemName: "minus.circle") }
+                .keyboardShortcut("m").help("Minimize PDF Studio")
             Button { showPages.toggle() } label: { Image(systemName: "sidebar.left") }.help("Page thumbnails")
             HStack {
                 Text(name).font(.headline).lineLimit(1).truncationMode(.middle)
@@ -194,7 +205,10 @@ private struct PDFWorkspace: View {
                 }.labelsHidden().fixedSize()
             } else if tool == .select {
                 Group {
-                    Button("Highlight") { markup(.highlight) }
+                    Button("Highlight") {
+                        if (canvas.currentSelection?.string ?? "").isEmpty { tool = .highlight }
+                        else { markup(.highlight) }
+                    }
                     Button("Underline") { markup(.underline) }
                     Button("Strike") { markup(.strikeOut) }
                 }.disabled(!doc.allowsCommenting)
@@ -207,16 +221,47 @@ private struct PDFWorkspace: View {
                 }.fixedSize()
             }
             if ![.move, .erase].contains(tool) {
-                ColorPicker("Color", selection: $color, supportsOpacity: false).labelsHidden().help("Ink color")
+                HStack(spacing: 5) {
+                    ForEach([Color(nsColor: .black), .yellow, .orange, .pink, .green, .cyan, .blue, .purple, .white], id: \.self) { ink in
+                        Button { color = ink } label: {
+                            Circle().fill(ink).frame(width: 15, height: 15)
+                                .overlay(Circle().stroke(.white.opacity(color == ink ? 1 : 0.3), lineWidth: color == ink ? 2 : 1))
+                        }.buttonStyle(.plain).help(ink.description)
+                    }
+                }
             }
             Text(tool.hint).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             Spacer()
-            Menu("OCR") {
-                Button("Recognize Current Page") { recognize(all: false) }
-                Button("Recognize All Scanned Pages") { recognize(all: true) }
-            }.fixedSize().disabled(!doc.allowsDocumentChanges)
-            .help("Recognize text on this Mac. Pages with existing text are skipped.")
+            Menu("Forms") {
+                Button("Add text field") { tool = .cell }.disabled(!doc.allowsCommenting)
+                Divider()
+                ForEach(PDFFormTemplate.allCases, id: \.self) { template in
+                    Button("Insert " + template.rawValue) {
+                        do { addPages([try template.makePage()]); tool = .select }
+                        catch { self.error = error.localizedDescription }
+                    }.disabled(!doc.allowsDocumentAssembly)
+                }
+                Menu("Save blank form…") {
+                    ForEach(PDFFormTemplate.allCases, id: \.self) { template in
+                        Button(template.rawValue) {
+                            let panel = NSSavePanel()
+                            panel.allowedContentTypes = [.pdf]
+                            panel.nameFieldStringValue = template.rawValue + ".pdf"
+                            guard panel.runModal() == .OK, let url = panel.url else { return }
+                            do {
+                                let form = PDFDocument()
+                                form.insert(try template.makePage(), at: 0)
+                                guard let data = form.dataRepresentation() else { throw CocoaError(.fileWriteUnknown) }
+                                try data.write(to: url, options: .atomic)
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    }
+                }
+                Button("Import PDF or Word form…") { insertPDF(allowWord: true) }.disabled(!doc.allowsDocumentAssembly)
+            }.fixedSize()
             Menu("Pages") {
+                Button("Recognize imported scans") { recognize(all: true) }
+                Divider()
                 Button("Rotate left") { changePage { studio.rotate($0, by: -90) } }
                 Button("Rotate right") { changePage { studio.rotate($0, by: 90) } }
                 Divider()
@@ -321,12 +366,25 @@ private struct PDFWorkspace: View {
         refresh(goTo: at + 1)
     }
 
-    private func insertPDF() {
+    private func insertPDF(allowWord: Bool = false) {
         let picker = NSOpenPanel()
         picker.allowedContentTypes = [.pdf]
+        if allowWord {
+            picker.allowedContentTypes += ["docx", "doc"].compactMap { UTType(filenameExtension: $0) }
+            picker.message = "Word documents are converted to PDF. Layout can change. Use Field to add fillable areas."
+        }
         guard picker.runModal() == .OK, let url = picker.url else { return }
         do {
-            let other = try PDFEngine.openDocument(at: url)
+            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            var pdf = url
+            if allowWord && url.pathExtension.lowercased() != "pdf" {
+                try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+                let item = try OfficeDataEngine.convert(input: url, target: "pdf", outDir: temporary,
+                                                        options: .default, typstPath: nil) { _, _ in }
+                pdf = URL(fileURLWithPath: item.path)
+            }
+            let other = try PDFEngine.openDocument(at: pdf)
             guard other.allowsCopying else { throw CocoaError(.fileReadNoPermission) }
             let pages = (0..<other.pageCount).compactMap { other.page(at: $0)?.copy() as? PDFPage }
             guard !pages.isEmpty, pages.count == other.pageCount else { throw CocoaError(.fileReadCorruptFile) }
@@ -334,7 +392,7 @@ private struct PDFWorkspace: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func recognize(all: Bool) {
+    private func recognize(all: Bool, automatic: Bool = false) {
         guard ocrTask == nil, canvas.finishText() else { return }
         let initial = pageNumber
         let indices = all ? Array(0..<doc.pageCount) : [initial - 1]
@@ -349,10 +407,13 @@ private struct PDFWorkspace: View {
                 for index in indices {
                     try Task.checkCancellation()
                     guard let page = doc.page(at: index) else { continue }
+                    guard (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          !page.annotations.contains(where: { $0.type == "Widget" }) else { continue }
                     ocrStatus = "Recognizing page \(index + 1) of \(doc.pageCount)…"
                     await Task.yield()
                     count += try await studio.recognizePage(page)
                 }
+                guard !automatic else { return }
                 error = count == 0 ? "No new text found. OCR skips pages with existing text." :
                     "Recognized \(count) lines. Click text to edit it or use Find. Save Copy keeps the searchable layer."
             } catch is CancellationError {
@@ -506,17 +567,29 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
     }
 
     private var paragraph: ParagraphLayer?
+    private var flowPreview: FlowPreview?
+    private var previewTask: Task<Void, Never>?
 
     private func positionParagraph() {
         guard let layer = paragraph, let host = layer.superview else { return }
         let rect = layer.block.frame
         let height = max(rect.height, layer.contentHeight)
-        let pageBox = CGRect(x: rect.minX, y: rect.maxY - height, width: rect.width, height: height)
+        let available = max(rect.height, rect.maxY - layer.block.source.bounds(for: .cropBox).minY)
+        let visible = min(available, height)
+        let pageBox = CGRect(x: rect.minX, y: rect.maxY - visible, width: rect.width, height: visible)
         layer.frame = host.convert(convert(pageBox, from: layer.block.source), from: self)
         // The PDF document view may already be magnified. Use its coordinate
         // conversion exactly once, keeping TextKit in PDF points at every zoom.
         layer.bounds = CGRect(origin: .zero, size: pageBox.size)
-        layer.editor.frame = layer.bounds
+        if let flowPreview {
+            let sheet = layer.block.source.bounds(for: .cropBox)
+            flowPreview.frame = host.convert(convert(sheet, from: layer.block.source), from: self)
+            flowPreview.bounds = sheet
+        }
+        layer.viewport.frame = layer.bounds
+        layer.editor.frame = CGRect(x: 0, y: 0, width: rect.width, height: height)
+        layer.viewport.drawsBackground = height > rect.height + 1
+        layer.viewport.hasVerticalScroller = height > visible
         layer.needsDisplay = true
     }
 
@@ -527,6 +600,33 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
 
     func textDidChange(_ notification: Notification) {
         positionParagraph()
+        previewTask?.cancel()
+        guard let layer = paragraph else { return }
+        layer.editor.scrollRangeToVisible(layer.editor.selectedRange())
+        guard !layer.block.following.isEmpty, layer.contentHeight > layer.block.frame.height + 1 else {
+            flowPreview?.removeFromSuperview()
+            flowPreview = nil
+            return
+        }
+        // Preview the actual layout without replacing PDFKit's page during typing.
+        previewTask = Task { @MainActor [weak self, weak layer] in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled, let self, let layer, self.paragraph === layer,
+                  let host = layer.superview,
+                  let (pages, positions) = try? layer.block.render(layer.editor.attributedString(), preview: true),
+                  let first = pages.first else { return }
+            let overlay = FlowPreview()
+            overlay.page = first
+            overlay.regions = positions.flatMap { placement in
+                var rects = [placement.box]
+                if placement.page == 0 { rects.append(placement.box.offsetBy(dx: 0, dy: placement.dy)) }
+                return rects.map { $0.insetBy(dx: -1, dy: -1) }
+            }
+            self.flowPreview?.removeFromSuperview()
+            self.flowPreview = overlay
+            host.addSubview(overlay, positioned: .below, relativeTo: layer)
+            self.positionParagraph()
+        }
     }
 
     private func endParagraph(cancel: Bool) -> Bool {
@@ -545,6 +645,9 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
                 return false
             }
         }
+        previewTask?.cancel()
+        flowPreview?.removeFromSuperview()
+        flowPreview = nil
         layer.editor.delegate = nil
         layer.removeFromSuperview()
         if changed {
@@ -604,7 +707,37 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
     }
 
 
-    var input: PDFSurface?
+    private var regionPage: PDFPage?
+    private var region: CGRect?
+    private var selectingRegion = false
+    private let outline = NSView()
+    private func showOutline(_ rect: CGRect, on page: PDFPage) {
+        outline.frame = convert(rect, from: page)
+        outline.wantsLayer = true
+        outline.layer?.borderColor = NSColor.systemBlue.cgColor
+        outline.layer?.borderWidth = 1.5
+        if outline.superview == nil { addSubview(outline) }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let scroll = documentView?.enclosingScrollView { scroll.scrollWheel(with: event) }
+        else { super.scrollWheel(with: event) }
+    }
+
+    override func magnify(with event: NSEvent) {
+        autoScales = false
+        scaleFactor = min(maxScaleFactor, max(minScaleFactor, scaleFactor * (1 + event.magnification)))
+    }
+
+    var input: PDFSurface? {
+        didSet {
+            if oldValue?.tool != input?.tool {
+                region = nil
+                regionPage = nil
+                outline.removeFromSuperview()
+            }
+        }
+    }
     private var drawingPage: PDFPage?
     private var points: [CGPoint] = []
     private var moving: PDFAnnotation?
@@ -637,9 +770,25 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
             addSubview(overlay, positioned: .above, relativeTo: nil)
             liveInk = overlay
         }
+        if input.tool == .region {
+            selectingRegion = regionPage !== page || region?.contains(p) != true
+            if selectingRegion { region = nil; outline.removeFromSuperview() }
+            else if let region { original = region }
+            return
+        }
         if input.tool == .move || input.tool == .erase {
             guard let mark = page.annotation(at: p), let type = mark.type,
-                  ["Ink", "FreeText", "Text", "Square", "Circle", "Highlight", "Underline", "StrikeOut"].contains(type) else {
+                  ["Ink", "FreeText", "Text", "Square", "Circle", "Highlight", "Underline", "StrikeOut", "Line", "Widget", "Stamp"].contains(type),
+                  type != "Widget" || input.tool == .move else {
+                if input.tool == .move {
+                    do {
+                        if let block = try PDFParagraph.at(p, on: page, singleLine: event.modifierFlags.contains(.option)) {
+                            original = block.lineRects.reduce(CGRect.null) { $0.union($1) }
+                            showOutline(original, on: page)
+                            return
+                        }
+                    } catch { input.message(error.localizedDescription) }
+                }
                 drawingPage = nil
                 return
             }
@@ -655,12 +804,21 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
             return
         }
         let p = pagePoint(event, on: page)
-        if let moving {
+        if input.tool == .highlight {
+            setCurrentSelection(page.selection(from: start, to: p), animate: false)
+            return
+        }
+        if input.tool == .cell || (input.tool == .region && selectingRegion) {
+            showOutline(CGRect(origin: start, size: .zero).union(CGRect(origin: p, size: .zero)), on: page)
+            return
+        }
+        if input.tool == .move || input.tool == .region {
             let box = page.bounds(for: displayBox)
             var frame = original.offsetBy(dx: p.x - start.x, dy: p.y - start.y)
             frame.origin.x = max(box.minX, min(frame.minX, box.maxX - frame.width))
             frame.origin.y = max(box.minY, min(frame.minY, box.maxY - frame.height))
-            moving.bounds = frame
+            if let moving { moving.bounds = frame }
+            else { showOutline(frame, on: page) }
             return
         }
         guard [.pen, .box, .oval, .sign].contains(input.tool) else { return }
@@ -695,6 +853,52 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
         }
         if let preview { page.removeAnnotation(preview) }
         let end = pagePoint(event, on: page)
+        if input.tool == .highlight {
+            defer { clearSelection() }
+            guard hypot(end.x - start.x, end.y - start.y) > 1,
+                  let selection = page.selection(from: start, to: end) else { return }
+            let ink = input.color == .black ? NSColor.systemYellow : input.color
+            input.studio.add(selection.selectionsByLine().map { line in
+                let mark = PDFAnnotation(bounds: line.bounds(for: page), forType: .highlight, withProperties: nil)
+                mark.color = ink.withAlphaComponent(0.45)
+                return (page, mark)
+            })
+            return
+        }
+        if input.tool == .cell || (input.tool == .region && selectingRegion) {
+            let rect = CGRect(origin: start, size: .zero).union(CGRect(origin: end, size: .zero))
+            outline.removeFromSuperview()
+            guard rect.width > 3, rect.height > 3 else { return }
+            if input.tool == .cell {
+                let field = PDFAnnotation(bounds: rect, forType: .widget, withProperties: nil)
+                field.widgetFieldType = .text
+                field.fieldName = UUID().uuidString
+                field.font = .systemFont(ofSize: min(13, rect.height * 0.7))
+                field.isMultiline = rect.height > 30
+                field.backgroundColor = .clear
+                input.studio.add([(page, field)])
+            } else {
+                region = rect
+                regionPage = page
+                showOutline(rect, on: page)
+            }
+            return
+        }
+        if input.tool == .region || input.tool == .move {
+            outline.removeFromSuperview()
+            region = nil
+            regionPage = nil
+            guard hypot(end.x - start.x, end.y - start.y) > 1 else { return }
+            let sheet = page.bounds(for: displayBox)
+            var dest = original.offsetBy(dx: end.x - start.x, dy: end.y - start.y)
+            dest.origin.x = max(sheet.minX, min(dest.minX, sheet.maxX - dest.width))
+            dest.origin.y = max(sheet.minY, min(dest.minY, sheet.maxY - dest.height))
+            do {
+                try input.studio.moveRegion(original, on: page, to: dest, textOnly: input.tool == .move)
+                layoutDocumentView()
+            } catch { input.message(error.localizedDescription) }
+            return
+        }
         if input.tool == .text || input.tool == .note {
             if let mark = page.annotation(at: start), ["FreeText", "Text"].contains(mark.type ?? "") {
                 editAnnotation(mark, page: page, input: input)
@@ -727,7 +931,7 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
             return CGRect(x: min(start.x, sheet.maxX - w), y: max(start.y - h, sheet.minY), width: w, height: h)
         }
         switch input.tool {
-        case .select, .move, .erase: return nil
+        case .select, .move, .erase, .highlight, .region, .cell: return nil
         case .pen:
             return PDFStudio.ink([points], color: input.color, width: input.thickness)
         case .sign, .check:
@@ -781,6 +985,21 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
     }
 }
 
+private final class FlowPreview: NSView {
+    var page: PDFPage?
+    var regions: [CGRect] = []
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard !regions.isEmpty, let ref = page?.pageRef, let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.clip(to: regions)
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(bounds)
+        context.drawPDFPage(ref)
+    }
+}
+
 private final class ParagraphEditor: NSTextView {
     private let edits = UndoManager()
     override var undoManager: UndoManager? { edits }
@@ -789,6 +1008,7 @@ private final class ParagraphEditor: NSTextView {
 private final class ParagraphLayer: NSView {
     let block: PDFParagraph
     let editor: NSTextView
+    let viewport = NSScrollView()
     override var isFlipped: Bool { true }
 
     init(_ block: PDFParagraph) {
@@ -813,7 +1033,10 @@ private final class ParagraphLayer: NSView {
         editor.textContainer?.containerSize = CGSize(width: block.frame.width, height: .greatestFiniteMagnitude)
         editor.textStorage?.setAttributedString(block.text)
         editor.typingAttributes = block.text.attributes(at: 0, effectiveRange: nil)
-        addSubview(editor)
+        viewport.backgroundColor = .white
+        viewport.scrollerStyle = .overlay
+        viewport.documentView = editor
+        addSubview(viewport)
     }
 
     required init?(coder: NSCoder) { nil }
