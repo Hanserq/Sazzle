@@ -809,10 +809,15 @@ public enum ImageEngine {
                         let drg = Int(dr) - Int(dg)
                         let dbg = Int(db) - Int(dg)
                         if dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1 {
-                            out.append(UInt8(0x40 | ((Int(dr) + 2) << 4) | ((Int(dg) + 2) << 2) | (Int(db) + 2)))
+                            let rBits = (Int(dr) + 2) << 4
+                            let gBits = (Int(dg) + 2) << 2
+                            let bBits = Int(db) + 2
+                            out.append(UInt8(0x40 | rBits | gBits | bBits))
                         } else if dg >= -32 && dg <= 31 && drg >= -8 && drg <= 7 && dbg >= -8 && dbg <= 7 {
                             out.append(UInt8(0x80 | (Int(dg) + 32)))
-                            out.append(UInt8(((drg + 8) << 4) | (dbg + 8)))
+                            let rgBits = (drg + 8) << 4
+                            let bgBits = dbg + 8
+                            out.append(UInt8(rgBits | bgBits))
                         } else {
                             out.append(0xFE)
                             out.append(px.0); out.append(px.1); out.append(px.2)
