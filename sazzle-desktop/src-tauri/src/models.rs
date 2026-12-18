@@ -178,8 +178,58 @@ pub struct PhotoCrop {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToneCurvePayload {
+    pub blacks: f64,
+    pub shadows: f64,
+    pub midtones: f64,
+    pub highlights: f64,
+    pub whites: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
+pub struct HslAdjustmentPayload {
+    pub hue: Vec<f64>,
+    pub saturation: Vec<f64>,
+    pub luminance: Vec<f64>,
+}
+
+impl Default for HslAdjustmentPayload {
+    fn default() -> Self {
+        Self {
+            hue: vec![0.0; 8],
+            saturation: vec![0.0; 8],
+            luminance: vec![0.0; 8],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SelectivePointPayload {
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+    pub structure: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HealSpotPayload {
+    pub x: f64,
+    pub y: f64,
+    pub source_x: f64,
+    pub source_y: f64,
+    pub radius: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PhotoAdjust {
     pub brightness: f64,
     pub contrast: f64,
@@ -188,14 +238,66 @@ pub struct PhotoAdjust {
     pub exposure: f64,
     pub highlights: f64,
     pub shadows: f64,
+    pub whites: f64,
+    pub blacks: f64,
     pub vibrance: f64,
     pub tint: f64,
+    pub texture: f64,
+    pub clarity: f64,
+    pub ambiance: f64,
+    pub dehaze: f64,
+    pub fade: f64,
     pub sharpness: f64,
+    pub noise_reduction: f64,
     pub vignette: f64,
+    pub vignette_midpoint: f64,
+    pub grain: f64,
+    pub shadow_hue: f64,
+    pub shadow_sat: f64,
+    pub highlight_hue: f64,
+    pub highlight_sat: f64,
+    pub color_balance: f64,
+    pub curve: ToneCurvePayload,
+    pub hsl: HslAdjustmentPayload,
+}
+
+impl Default for PhotoAdjust {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            warmth: 0.0,
+            exposure: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            vibrance: 0.0,
+            tint: 0.0,
+            texture: 0.0,
+            clarity: 0.0,
+            ambiance: 0.0,
+            dehaze: 0.0,
+            fade: 0.0,
+            sharpness: 0.0,
+            noise_reduction: 0.0,
+            vignette: 0.0,
+            vignette_midpoint: 50.0,
+            grain: 0.0,
+            shadow_hue: 0.0,
+            shadow_sat: 0.0,
+            highlight_hue: 0.0,
+            highlight_sat: 0.0,
+            color_balance: 0.0,
+            curve: ToneCurvePayload::default(),
+            hsl: HslAdjustmentPayload::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PhotoEditsPayload {
     pub path: String,
     pub to_downloads: bool,
@@ -203,10 +305,39 @@ pub struct PhotoEditsPayload {
     pub flip_h: bool,
     pub flip_v: bool,
     pub crop: Option<PhotoCrop>,
+    pub straighten: f64,
+    pub perspective_v: f64,
+    pub perspective_h: f64,
     pub scale: f64,
     pub quality: u8,
     pub cutout: bool,
+    pub format: Option<String>,
     pub adjust: PhotoAdjust,
+    pub selective_points: Vec<SelectivePointPayload>,
+    pub heal_spots: Vec<HealSpotPayload>,
+}
+
+impl Default for PhotoEditsPayload {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            to_downloads: false,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            straighten: 0.0,
+            perspective_v: 0.0,
+            perspective_h: 0.0,
+            scale: 1.0,
+            quality: 92,
+            cutout: false,
+            format: None,
+            adjust: PhotoAdjust::default(),
+            selective_points: Vec::new(),
+            heal_spots: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

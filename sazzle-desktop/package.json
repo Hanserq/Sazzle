@@ -1,7 +1,7 @@
 {
   "name": "sazzle-desktop",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cross-platform Sazzle desktop conversion orb for Windows, Linux, and macOS",
   "type": "module",
   "scripts": {

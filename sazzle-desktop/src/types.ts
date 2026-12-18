@@ -179,9 +179,98 @@ export interface ConversionProgressEvent {
   note: string | null;
 }
 
+export interface PhotoCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ToneCurveAdjust {
+  blacks: number;
+  shadows: number;
+  midtones: number;
+  highlights: number;
+  whites: number;
+}
+
+export interface HslAdjust {
+  hue: number[];
+  saturation: number[];
+  luminance: number[];
+}
+
+export interface SelectivePoint {
+  x: number;
+  y: number;
+  radius: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  structure: number;
+}
+
+export interface HealSpot {
+  x: number;
+  y: number;
+  sourceX: number;
+  sourceY: number;
+  radius: number;
+}
+
+export interface PhotoAdjust {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  warmth: number;
+  exposure: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  vibrance: number;
+  tint: number;
+  texture: number;
+  clarity: number;
+  ambiance: number;
+  dehaze: number;
+  fade: number;
+  sharpness: number;
+  noiseReduction: number;
+  vignette: number;
+  vignetteMidpoint: number;
+  grain: number;
+  shadowHue: number;
+  shadowSat: number;
+  highlightHue: number;
+  highlightSat: number;
+  colorBalance: number;
+  curve: ToneCurveAdjust;
+  hsl: HslAdjust;
+}
+
+export interface PhotoEditsPayload {
+  path: string;
+  toDownloads: boolean;
+  rotation: number;
+  flipH: boolean;
+  flipV: boolean;
+  crop: PhotoCrop | null;
+  straighten: number;
+  perspectiveV: number;
+  perspectiveH: number;
+  scale: number;
+  quality: number;
+  cutout: boolean;
+  format: string | null;
+  adjust: PhotoAdjust;
+  selectivePoints: SelectivePoint[];
+  healSpots: HealSpot[];
+}
+
 export type SidePanelMode =
   | { kind: "none" }
   | { kind: "workshop" }
   | { kind: "photo"; path: string; toDownloads: boolean }
-  | { kind: "pdf"; path: string; toDownloads: boolean }
+  | { kind: "pdf"; paths: string[]; toDownloads: boolean }
   | { kind: "summary"; path: string };

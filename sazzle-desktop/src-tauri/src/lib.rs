@@ -17,17 +17,22 @@ use std::sync::{Arc, Mutex};
 use tauri::image::Image as TauriImage;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
+    WebviewWindowBuilder,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 pub struct AppState {
     pub cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub pre_fullscreen: Mutex<Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
             cancellations: Mutex::new(HashMap::new()),
+            pre_fullscreen: Mutex::new(None),
         }
     }
 }
@@ -145,6 +150,22 @@ fn save_binary_output(
 }
 
 #[tauri::command]
+fn overwrite_binary_file(app: AppHandle, target_path: String, data_base64: String, target_tag: String) -> Result<String, String> {
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_base64)
+        .map_err(|e| e.to_string())?;
+    let target = Path::new(&target_path);
+    let tmp = target.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    let history = settings::record_history(&[target_path.clone()], &target_tag);
+    let _ = app.emit("sazzle://history-updated", history);
+    Ok(target_path)
+}
+
+#[tauri::command]
 fn save_text_output(
     app: AppHandle,
     source_path: String,
@@ -246,8 +267,23 @@ fn reveal_in_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn resize_orb_window(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+fn resize_orb_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    width: f64,
+    height: f64,
+    resizable: Option<bool>,
+) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("orb") {
+        if let Ok(mut guard) = state.pre_fullscreen.lock() {
+            *guard = None;
+        }
+        if !resizable.unwrap_or(false) && win.is_fullscreen().unwrap_or(false) {
+            let _ = win.set_fullscreen(false);
+        }
+        if let Some(r) = resizable {
+            let _ = win.set_resizable(r);
+        }
         let old_pos = win.outer_position().ok();
         let old_size = win.outer_size().ok();
         let scale = win.scale_factor().unwrap_or(1.0);
@@ -263,8 +299,54 @@ fn resize_orb_window(app: AppHandle, width: f64, height: f64) -> Result<(), Stri
                 (cy - new_h / 2).max(20),
             ));
         }
+        let _ = app.emit("sazzle://fullscreen-changed", false);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn minimize_orb_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("orb") {
+        win.minimize().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_editor_fullscreen(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window("orb") else {
+        return Ok(false);
+    };
+    let saved = state.pre_fullscreen.lock().ok().and_then(|mut g| g.take());
+    if let Some((pos, size)) = saved {
+        let _ = win.set_size(size);
+        let _ = win.set_position(pos);
+        let _ = app.emit("sazzle://fullscreen-changed", false);
+        return Ok(false);
+    }
+    if win.is_fullscreen().unwrap_or(false) {
+        let _ = win.set_fullscreen(false);
+        let _ = app.emit("sazzle://fullscreen-changed", false);
+        return Ok(false);
+    }
+    // Store bounds and fill active monitor seamlessly across frameless Windows/Linux/macOS
+    if let (Ok(pos), Ok(size), Ok(Some(mon))) = (win.outer_position(), win.outer_size(), win.current_monitor()) {
+        if let Ok(mut guard) = state.pre_fullscreen.lock() {
+            *guard = Some((pos, size));
+        }
+        let _ = win.set_resizable(true);
+        let mpos = mon.position();
+        let msz = mon.size();
+        let _ = win.set_position(*mpos);
+        let _ = win.set_size(*msz);
+        let _ = win.set_focus();
+        let _ = app.emit("sazzle://fullscreen-changed", true);
+        return Ok(true);
+    }
+    let next = !win.is_fullscreen().unwrap_or(false);
+    let _ = win.set_fullscreen(next);
+    let _ = app.emit("sazzle://fullscreen-changed", next);
+    Ok(next)
 }
 
 #[tauri::command]
@@ -486,6 +568,7 @@ pub fn run() {
             apply_photo_edits,
             read_file_base64,
             save_binary_output,
+            overwrite_binary_file,
             save_text_output,
             summarize_file,
             ask_summary_question,
@@ -495,6 +578,8 @@ pub fn run() {
             clear_history,
             reveal_in_folder,
             resize_orb_window,
+            minimize_orb_window,
+            toggle_editor_fullscreen,
             set_orb_visible,
             open_window,
             grab_os_selection,
@@ -507,6 +592,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{HealSpotPayload, SelectivePointPayload};
     use engines::{archive_engine, image_engine, office_engine, ConversionOptions, ResizeRule};
     use image::{DynamicImage, RgbaImage};
 
@@ -549,8 +635,72 @@ mod tests {
 
         let (zip_out, _) = archive_engine::run(&[csv_path.clone(), json_out.clone()], "zip", Some(&tmp), None, None).unwrap();
         assert!(zip_out.is_file());
+        let (cmp_zip, _) = archive_engine::compress_package(&zip_out, "cmp-balanced", Some(&tmp)).unwrap();
+        assert!(cmp_zip.is_file());
+        let (cmp_pdf, _) = office_engine::compress_pdf(&pdf_out, "cmp-balanced", Some(&tmp)).unwrap();
+        assert!(fs::read(&cmp_pdf).unwrap().starts_with(b"%PDF-"));
         let (extracted, _) = archive_engine::run(&[zip_out], "extract", Some(&tmp), None, None).unwrap();
         assert!(extracted.is_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compresses_transparent_png_and_applies_lightroom_edits() {
+        let tmp = std::env::temp_dir().join(format!("sazzle-photo-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_png = tmp.join("alpha.png");
+        let mut rgba = RgbaImage::new(96, 96);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            let alpha = if x < 24 && y < 24 { 0 } else { 255 };
+            *px = image::Rgba([(x * 2) as u8, (y * 2) as u8, 180, alpha]);
+        }
+        DynamicImage::ImageRgba8(rgba).save(&src_png).unwrap();
+
+        let opts = ConversionOptions {
+            resize: ResizeRule::Original,
+            quality: 80,
+        };
+        let (cmp_png, _) = image_engine::convert(&src_png, "cmp-strong", Some(&tmp), "cmp", &opts).unwrap();
+        assert_eq!(cmp_png.extension().and_then(|e| e.to_str()), Some("png"));
+        let decoded_cmp = image::open(&cmp_png).unwrap().to_rgba8();
+        assert!(decoded_cmp.get_pixel(4, 4)[3] < 32);
+
+        let mut payload = PhotoEditsPayload {
+            path: src_png.to_string_lossy().to_string(),
+            straighten: 3.5,
+            perspective_v: 12.0,
+            quality: 88,
+            format: Some("jpg".to_string()),
+            ..PhotoEditsPayload::default()
+        };
+        payload.adjust.exposure = 18.0;
+        payload.adjust.clarity = 35.0;
+        payload.adjust.ambiance = 22.0;
+        payload.adjust.fade = 15.0;
+        payload.adjust.grain = 12.0;
+        payload.adjust.curve.midtones = 14.0;
+        payload.adjust.hsl.saturation[0] = 30.0;
+        payload.selective_points.push(SelectivePointPayload {
+            x: 0.5,
+            y: 0.5,
+            radius: 0.4,
+            brightness: 20.0,
+            contrast: 15.0,
+            saturation: 25.0,
+            structure: 10.0,
+        });
+        payload.heal_spots.push(HealSpotPayload {
+            x: 0.25,
+            y: 0.25,
+            source_x: 0.75,
+            source_y: 0.75,
+            radius: 0.12,
+        });
+
+        let edited = image_engine::apply_photo_edits(&payload).unwrap();
+        assert_eq!(edited.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert!(fs::metadata(&edited).unwrap().len() > 200);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

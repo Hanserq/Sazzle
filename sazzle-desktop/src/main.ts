@@ -14,7 +14,7 @@ import {
   segmentSvgPath,
   zoneAtPoint,
 } from "./rings";
-import { mountPdfStudio } from "./studios/pdfStudio";
+import { mountPdfStudio, type PdfStudioHandle } from "./studios/pdfStudio";
 import { mountPhotoStudio } from "./studios/photoStudio";
 import { mountSummaryPanel } from "./studios/summaryPanel";
 import { renderWorkshopPanel } from "./studios/workshopPanel";
@@ -46,6 +46,7 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
   let activePreset: string | null = null;
   let estimates: Record<string, CompressEstimate> = {};
   let sidePanel: SidePanelMode = { kind: "none" };
+  let pdfStudioHandle: PdfStudioHandle | null = null;
   let workshopEditingRing: RingId = "photo";
   let panelSize = "M";
   let status: CoreStatus | null = null;
@@ -62,13 +63,13 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
 
   async function syncWindowSize() {
     if (sidePanel.kind === "photo" || sidePanel.kind === "pdf") {
-      await invoke("resize_orb_window", { width: 1080, height: 740 });
+      await invoke("resize_orb_window", { width: 1180, height: 780, resizable: true });
     } else if (sidePanel.kind === "workshop" || sidePanel.kind === "summary") {
       const w = panelSize === "S" ? 780 : panelSize === "L" ? 1040 : 900;
       const h = panelSize === "S" ? 560 : panelSize === "L" ? 700 : 620;
-      await invoke("resize_orb_window", { width: w, height: h });
+      await invoke("resize_orb_window", { width: w, height: h, resizable: false });
     } else {
-      await invoke("resize_orb_window", { width: 340, height: 340 });
+      await invoke("resize_orb_window", { width: 340, height: 340, resizable: false });
     }
   }
 
@@ -139,7 +140,16 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
       return;
     }
     if (target === "pdf-edit" || target === "pdf-pages") {
-      sidePanel = { kind: "pdf", path: paths[0], toDownloads: false };
+      const pdfPaths = paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
+      const openPaths = pdfPaths.length ? pdfPaths : paths;
+      if (sidePanel.kind === "pdf" && pdfStudioHandle) {
+        for (const p of openPaths) {
+          if (!sidePanel.paths.includes(p)) sidePanel.paths.push(p);
+        }
+        void pdfStudioHandle.addTabs(openPaths);
+        return;
+      }
+      sidePanel = { kind: "pdf", paths: openPaths, toDownloads: false };
       await syncWindowSize();
       render();
       return;
@@ -348,6 +358,7 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
 
   function render() {
     if (sidePanel.kind === "photo") {
+      pdfStudioHandle = null;
       root.innerHTML = `<div class="stage-shell has-studio" id="studio-host"></div>`;
       mountPhotoStudio(
         root.querySelector("#studio-host")!,
@@ -368,16 +379,18 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
     }
     if (sidePanel.kind === "pdf") {
       root.innerHTML = `<div class="stage-shell has-studio" id="studio-host"></div>`;
-      mountPdfStudio(
+      pdfStudioHandle = mountPdfStudio(
         root.querySelector("#studio-host")!,
-        sidePanel.path,
+        sidePanel.paths,
         sidePanel.toDownloads,
         async (out) => {
+          pdfStudioHandle = null;
           sidePanel = { kind: "none" };
           await syncWindowSize();
           setCoreStatus({ title: "Saved PDF", hint: out.split(/[\\/]/).pop() ?? "PDF", tone: "ok", outputs: [out] }, 6000);
         },
         async () => {
+          pdfStudioHandle = null;
           sidePanel = { kind: "none" };
           await syncWindowSize();
           render();
@@ -385,6 +398,7 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
       );
       return;
     }
+    pdfStudioHandle = null;
 
     root.innerHTML = `
       <div class="stage-shell">
@@ -658,6 +672,21 @@ async function mountOrbView(root: HTMLElement, boot: BootstrapPayload) {
 
   getCurrentWebview().onDragDropEvent(async (ev) => {
     const p = ev.payload;
+    if (sidePanel.kind === "pdf" && pdfStudioHandle) {
+      if (p.type === "drop") {
+        const pdfs = p.paths.filter((x) => x.toLowerCase().endsWith(".pdf"));
+        if (pdfs.length) {
+          for (const item of pdfs) {
+            if (!sidePanel.paths.includes(item)) sidePanel.paths.push(item);
+          }
+          await pdfStudioHandle.addTabs(pdfs);
+        }
+      }
+      return;
+    }
+    if (sidePanel.kind === "photo") {
+      return;
+    }
     const stage = root.querySelector<HTMLElement>("#orb-stage");
     const rect = stage?.getBoundingClientRect();
     const x = rect ? (p as any).position.x - rect.left : 150;

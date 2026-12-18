@@ -205,7 +205,20 @@ pub async fn run_batch(
             }
             let before_sz = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
             let res: Result<(PathBuf, Option<String>), String> =
-                if image_engine::is_image_target(target) && image_engine::is_image_path(input) {
+                if matches!(target, "cmp-light" | "cmp-balanced" | "cmp-strong" | "cmp-extreme") {
+                    let ext = input.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                    if ext == "pdf" {
+                        office_engine::compress_pdf(input, target, out_dir)
+                    } else if matches!(ext.as_str(), "zip" | "cbz" | "docx" | "xlsx" | "pptx" | "epub" | "odt") {
+                        archive_engine::compress_package(input, target, out_dir)
+                    } else if media_engine::is_media_path(input) {
+                        media_engine::convert(input, target, out_dir, &cancel)
+                    } else if image_engine::is_image_path(input) {
+                        image_engine::convert(input, target, out_dir, suffix, &opts)
+                    } else {
+                        Err(format!("Cannot compress {}", input.display()))
+                    }
+                } else if image_engine::is_image_target(target) && image_engine::is_image_path(input) {
                     image_engine::convert(input, target, out_dir, suffix, &opts)
                 } else if media_engine::is_media_target(target)
                     || media_engine::is_media_path(input) && media_engine::is_transcribe_target(target)

@@ -79,7 +79,7 @@ pub fn run(
         "7z" | "7z-lock" => {
             let bin = seven_zip.ok_or_else(|| "7-Zip (7zz) module is required for .7z archives".to_string())?;
             let mut cmd = Command::new(bin);
-            cmd.arg("a").arg("-t7z");
+            cmd.arg("a").arg("-t7z").arg("-mx=9").arg("-mmt=on");
             if let Some(pw) = clean_pw {
                 cmd.arg(format!("-p{pw}")).arg("-mhe=on");
             }
@@ -123,7 +123,9 @@ pub fn run(
 fn write_zip(inputs: &[PathBuf], out_path: &Path, password: Option<&str>) -> Result<(), String> {
     let file = fs::File::create(out_path).map_err(|e| e.to_string())?;
     let mut zip = ZipWriter::new(file);
-    let mut opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(9));
     if let Some(pw) = password {
         opts = opts.with_aes_encryption(AesMode::Aes256, pw);
     }
@@ -159,6 +161,54 @@ fn write_zip(inputs: &[PathBuf], out_path: &Path, password: Option<&str>) -> Res
     }
     zip.finish().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn compress_package(input: &Path, target: &str, out_dir: Option<&Path>) -> Result<(PathBuf, Option<String>), String> {
+    let orig_len = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("zip").to_lowercase();
+    let file = fs::File::open(input).map_err(|e| e.to_string())?;
+    let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+
+    let (max_edge, quality): (u32, u8) = match target {
+        "cmp-light" => (2400, 86),
+        "cmp-balanced" => (1800, 76),
+        "cmp-strong" => (1400, 62),
+        _ => (1000, 44),
+    };
+
+    let out_url = super::unique_file(input, out_dir, "compressed", &ext);
+    let out_file = fs::File::create(&out_url).map_err(|e| e.to_string())?;
+    let mut writer = ZipWriter::new(out_file);
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(9));
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if entry.is_dir() {
+            let _ = writer.add_directory(&name, opts.clone());
+            continue;
+        }
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut raw).map_err(|e| e.to_string())?;
+        let e_ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let final_bytes = if matches!(e_ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "tiff" | "tif") {
+            super::image_engine::compress_embedded_image(&raw, &e_ext, max_edge, quality).unwrap_or(raw)
+        } else {
+            raw
+        };
+        writer.start_file(name, opts.clone()).map_err(|e| e.to_string())?;
+        writer.write_all(&final_bytes).map_err(|e| e.to_string())?;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+
+    let after_len = fs::metadata(&out_url).map(|m| m.len()).unwrap_or(0);
+    if orig_len > 0 && (after_len == 0 || after_len >= orig_len) {
+        let _ = fs::copy(input, &out_url);
+        return Ok((out_url, Some("Already compact".to_string())));
+    }
+    Ok((out_url, Some("Compressed package with DEFLATE-9".to_string())))
 }
 
 fn write_tar(inputs: &[PathBuf], out_path: &Path, gzip: bool) -> Result<(), String> {

@@ -16,6 +16,7 @@ const MEDIA_TARGETS: &[&str] = &[
     "vid-1080p", "vid-720p", "vup-turbo-1080p", "vup-turbo-4k", "vup-clean", "vup-clean-1080p",
     "vup-1080p", "vup-2k", "vup-4k", "vup-fast", "mp3", "wav", "m4a", "flac", "ogg", "aiff",
     "opus", "aac", "caf", "alac", "wma",
+    "cmp-light", "cmp-balanced", "cmp-strong", "cmp-extreme",
 ];
 
 const TRANSCRIBE_TARGETS: &[&str] = &[
@@ -54,7 +55,21 @@ pub fn convert(
             .to_string()
     })?;
 
+    let is_audio_only = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| ["mp3", "wav", "m4a", "flac", "ogg", "aiff", "opus", "aac", "caf", "alac", "wma"].contains(&e.to_lowercase().as_str()))
+        .unwrap_or(false);
+
     let (ext, args): (&str, Vec<&str>) = match target {
+        "cmp-light" if is_audio_only => ("m4a", vec!["-vn", "-c:a", "aac", "-b:a", "160k"]),
+        "cmp-balanced" if is_audio_only => ("m4a", vec!["-vn", "-c:a", "aac", "-b:a", "128k"]),
+        "cmp-strong" if is_audio_only => ("m4a", vec!["-vn", "-c:a", "aac", "-b:a", "96k"]),
+        "cmp-extreme" if is_audio_only => ("m4a", vec!["-vn", "-ac", "1", "-c:a", "aac", "-b:a", "48k"]),
+        "cmp-light" => ("mp4", vec!["-vf", "scale=-2:'min(1080,ih)'", "-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]),
+        "cmp-balanced" => ("mp4", vec!["-vf", "scale=-2:'min(1080,ih)'", "-c:v", "libx264", "-preset", "medium", "-crf", "25", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]),
+        "cmp-strong" => ("mp4", vec!["-vf", "scale=-2:'min(720,ih)'", "-c:v", "libx264", "-preset", "medium", "-crf", "28", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"]),
+        "cmp-extreme" => ("mp4", vec!["-vf", "scale=-2:'min(480,ih)'", "-c:v", "libx264", "-preset", "medium", "-crf", "32", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"]),
         "mp4" => ("mp4", vec!["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart"]),
         "mov" => ("mov", vec!["-c:v", "libx264", "-c:a", "aac"]),
         "webm" => ("webm", vec!["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus"]),
