@@ -176,7 +176,7 @@ struct SazzleVerifyRunner {
             try check(rendered.width == 150 && rendered.height == 300, "cropped output matches dimensions")
         }
 
-        await runTest("PDF Studio replaces embedded words without leaving hidden originals") {
+        await runTest("PDF Studio vector paragraph editing, reflow and undo") {
             try await MainActor.run {
                 let ink = ImageEngine.makeCGImage(rgba: [255,255,255,255, 0,0,0,255, 0,0,0,0], width: 3, height: 1)!
                 let lines = try PDFStudio.signatureLines(ink)
@@ -185,21 +185,68 @@ struct SazzleVerifyRunner {
                 var sheet = CGRect(x: 0, y: 0, width: 400, height: 300)
                 let context = CGContext(url as CFURL, mediaBox: &sheet, nil)!
                 context.beginPDFPage(nil)
+                context.stroke(CGRect(x: 15, y: 15, width: 370, height: 270))
+                context.textPosition = CGPoint(x: 50, y: 220)
+                CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: "Submitted to", attributes: [.font: NSFont(name: "Helvetica-Bold", size: 13)!])), context)
                 context.textPosition = CGPoint(x: 50, y: 100)
                 let line = NSAttributedString(string: "Hello world neighbor", attributes: [.font: NSFont(name: "Helvetica", size: 15)!])
                 CTLineDraw(CTLineCreateWithAttributedString(line), context)
+                context.textPosition = CGPoint(x: 50, y: 82)
+                CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: "second line", attributes: [.font: NSFont(name: "Helvetica", size: 15)!])), context)
                 context.endPDFPage()
                 context.closePDF()
                 let studio = try PDFStudio(source: url)
                 let page = studio.document.page(at: 0)!
-                let word = page.selectionForWord(at: CGPoint(x: 98, y: 103))!
-                try studio.replaceWord(on: page, selection: word, with: "Earth")
+                guard let block = try studio.paragraph(on: page, at: CGPoint(x: 98, y: 103)) else { throw CocoaError(.fileReadUnknown) }
+                try check(block.text.string == "Hello world neighbor second line", "paragraph includes both lines: \(block.text.string)")
+                let edited = NSMutableAttributedString(attributedString: block.text)
+                edited.replaceCharacters(in: NSRange(location: 6, length: 5), with: "Earth and our lovely")
+                try studio.replace(block, with: edited)
                 studio.undo()
                 try check(studio.document.string?.contains("world") == true, "undo restores old text")
                 studio.redo()
                 let result = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
                 let output = result.string ?? ""
+                let saved = result.page(at: 0)!
+                var resources: CGPDFDictionaryRef?, objects: CGPDFDictionaryRef?
+                let hasImages = CGPDFDictionaryGetDictionary(saved.pageRef!.dictionary!, "Resources", &resources) &&
+                    CGPDFDictionaryGetDictionary(resources!, "XObject", &objects)
+                guard let label = try studio.paragraph(on: studio.document.page(at: 0)!, at: CGPoint(x: 65, y: 224)) else { throw CocoaError(.fileReadUnknown) }
+                let font = label.text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+                try check(label.text.string == "Submitted to" && font?.pointSize == 13 && font?.fontName == "Helvetica-Bold", "full label with original weight and size")
+                try check(!hasImages && output.contains("Submitted to") && output.contains("second"), "vector page and neighboring label survive: \(output)")
                 try check(output.contains("Earth") && !output.contains("world") && output.contains("neighbor") && output.contains("Hello"), "searchable replacement: \\(output)")
+            }
+        }
+        await runTest("Scanned PDF Vision OCR, editing and searchable save") {
+            let url = dir.appendingPathComponent("scanned.pdf")
+            let bitmap = CGContext(data: nil, width: 1200, height: 600, bitsPerComponent: 8, bytesPerRow: 0,
+                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            bitmap.setFillColor(NSColor.white.cgColor)
+            bitmap.fill(CGRect(x: 0, y: 0, width: 1200, height: 600))
+            bitmap.setFillColor(NSColor.black.cgColor)
+            bitmap.textPosition = CGPoint(x: 100, y: 300)
+            let caption = NSAttributedString(string: "Computer Science", attributes: [.font: NSFont(name: "Helvetica", size: 78)!])
+            CTLineDraw(CTLineCreateWithAttributedString(caption), bitmap)
+            var box = CGRect(x: 0, y: 0, width: 400, height: 200)
+            let writer = CGContext(url as CFURL, mediaBox: &box, nil)!
+            writer.beginPDFPage(nil)
+            writer.draw(bitmap.makeImage()!, in: box)
+            writer.endPDFPage()
+            writer.closePDF()
+            let studio = try await MainActor.run { try PDFStudio(source: url) }
+            let scanned = await MainActor.run { studio.document.page(at: 0)! }
+            let count = try await studio.recognizePage(scanned)
+            try await MainActor.run {
+                let page = studio.document.page(at: 0)!
+                try check(count > 0 && page.string?.contains("Science") == true, "Vision added searchable text")
+                guard let block = try studio.paragraph(on: page, at: CGPoint(x: 75, y: 108)) else { throw CocoaError(.fileReadUnknown) }
+                let value = NSMutableAttributedString(attributedString: block.text)
+                value.replaceCharacters(in: NSRange(location: 0, length: value.length), with: "Mathematics")
+                try studio.replace(block, with: value)
+                let saved = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                let output = saved.string ?? ""
+                try check(output.contains("Mathematics") && !output.contains("Science"), "OCR replacement persists: \(output)")
             }
         }
         await runTest("PDF Studio signature, editable text, pages, undo and save copy") {

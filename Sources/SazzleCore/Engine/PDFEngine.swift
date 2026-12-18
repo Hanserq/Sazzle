@@ -368,7 +368,7 @@ public enum PDFEngine {
         return .file(input: input, output: outURL, note: totalWords > 0 ? "\(totalWords) words recognized" : "Searchable PDF saved")
     }
 
-    private static func drawInvisibleOCRString(_ text: String, in rect: CGRect, context: CGContext) {
+    static func drawInvisibleOCRString(_ text: String, in rect: CGRect, context: CGContext) {
         let font = CTFontCreateWithName("Helvetica" as CFString, rect.height * 0.88, nil)
         let attrs: [NSAttributedString.Key: Any] = [.font: font]
         let attrStr = NSAttributedString(string: text, attributes: attrs)

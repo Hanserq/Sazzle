@@ -68,7 +68,7 @@ private enum PDFTool: String, CaseIterable {
 
     var hint: String {
         switch self {
-        case .select: "Click a word to edit. Drag to select. Word edits rasterize the page and fit text on white."
+        case .select: "Click text to edit · Drag to select · ⌘Return applies · Esc cancels"
         case .move: "Drag a mark to move it. Click added text or a note to edit it."
         case .erase: "Click a mark to remove it."
         case .pen: "Drag to draw."
@@ -97,6 +97,8 @@ private struct PDFWorkspace: View {
     @State private var imported = false
     @State private var showPages = true
     @State private var discard = false
+    @State private var ocrTask: Task<Void, Never>?
+    @State private var ocrStatus = ""
     @State private var error: String?
     private let accent = Color(red: 0.51, green: 0.94, blue: 0.83)
     private var doc: PDFDocument { studio.document }
@@ -113,7 +115,7 @@ private struct PDFWorkspace: View {
                     Divider()
                 }
                 PDFSurface(canvas: canvas, studio: studio, tool: tool, color: NSColor(color),
-                           fontSize: fontSize, thickness: thickness, signature: signature, imported: imported,
+                           fontSize: fontSize, thickness: thickness, signature: signature, imported: imported, busy: ocrTask != nil,
                            message: { error = $0 })
                 Divider()
                 toolRail
@@ -121,6 +123,20 @@ private struct PDFWorkspace: View {
             Divider()
             bottomBar
         }
+        .disabled(ocrTask != nil)
+        .overlay {
+            if ocrTask != nil {
+                ZStack {
+                    Color.black.opacity(0.32).contentShape(Rectangle()).onTapGesture {}
+                    VStack(spacing: 14) {
+                        ProgressView()
+                        Text(ocrStatus).monospacedDigit()
+                        Button("Stop OCR") { ocrTask?.cancel() }
+                    }.padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+            }
+        }
+        .onDisappear { ocrTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged, object: canvas)) { _ in
             if let current = canvas.currentPage {
                 let index = doc.index(for: current)
@@ -162,7 +178,7 @@ private struct PDFWorkspace: View {
             Button { find() } label: { Image(systemName: "magnifyingglass") }.disabled(query.isEmpty)
             Button("Cancel") { discard = true }.keyboardShortcut(.cancelAction)
             Button("Save Copy") {
-                canvas.finishText()
+                guard canvas.finishText() else { return }
                 canvas.window?.makeFirstResponder(nil)
                 do { try save() } catch { self.error = error.localizedDescription }
             }.buttonStyle(.borderedProminent).tint(accent).foregroundStyle(.black).keyboardShortcut("s")
@@ -195,6 +211,11 @@ private struct PDFWorkspace: View {
             }
             Text(tool.hint).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             Spacer()
+            Menu("OCR") {
+                Button("Recognize Current Page") { recognize(all: false) }
+                Button("Recognize All Scanned Pages") { recognize(all: true) }
+            }.fixedSize().disabled(!doc.allowsDocumentChanges)
+            .help("Recognize text on this Mac. Pages with existing text are skipped.")
             Menu("Pages") {
                 Button("Rotate left") { changePage { studio.rotate($0, by: -90) } }
                 Button("Rotate right") { changePage { studio.rotate($0, by: 90) } }
@@ -313,6 +334,33 @@ private struct PDFWorkspace: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private func recognize(all: Bool) {
+        guard ocrTask == nil, canvas.finishText() else { return }
+        let initial = pageNumber
+        let indices = all ? Array(0..<doc.pageCount) : [initial - 1]
+        tool = .select
+        ocrTask = Task { @MainActor in
+            var count = 0
+            defer {
+                ocrTask = nil
+                if count > 0 { refresh(goTo: initial) }
+            }
+            do {
+                for index in indices {
+                    try Task.checkCancellation()
+                    guard let page = doc.page(at: index) else { continue }
+                    ocrStatus = "Recognizing page \(index + 1) of \(doc.pageCount)…"
+                    await Task.yield()
+                    count += try await studio.recognizePage(page)
+                }
+                error = count == 0 ? "No new text found. OCR skips pages with existing text." :
+                    "Recognized \(count) lines. Click text to edit it or use Find. Save Copy keeps the searchable layer."
+            } catch is CancellationError {
+                // Completed pages remain editable and individually undoable.
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     private func find() {
         guard !query.isEmpty else { return }
         guard let match = doc.findString(query, fromSelection: canvas.currentSelection, withOptions: .caseInsensitive)
@@ -346,6 +394,7 @@ private struct PDFSurface: NSViewRepresentable {
     let thickness: CGFloat
     let signature: [[CGPoint]]
     let imported: Bool
+    let busy: Bool
     let message: (String) -> Void
 
     func makeNSView(context: Context) -> StudioPDFView {
@@ -364,7 +413,7 @@ private struct PDFSurface: NSViewRepresentable {
     }
 }
 
-private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegate {
+private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegate, NSTextViewDelegate {
     private var clickMonitor: Any?
     private var clickStart: CGPoint?
     private var field: NSTextField?
@@ -378,8 +427,27 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
         // stationary clicks, leaving drag selection and links to PDFKit.
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) { [weak self] event in
             guard let self, let window = self.window, event.window === window else { return event }
+            if self.input?.busy == true { return event }
             if event.type == .keyDown {
-                if event.keyCode == 53, self.field != nil {
+                if let editor = self.paragraph?.editor, window.firstResponder === editor,
+                   event.modifierFlags.intersection([.command, .control, .option]) == .command {
+                    switch event.charactersIgnoringModifiers?.lowercased() {
+                    case "a": editor.selectAll(nil)
+                    case "c": editor.copy(nil)
+                    case "v": editor.pasteAsPlainText(nil)
+                    case "x": editor.cut(nil)
+                    case "z":
+                        if event.modifierFlags.contains(.shift) { editor.undoManager?.redo() }
+                        else { editor.undoManager?.undo() }
+                    default: break
+                    }
+                    if ["a", "c", "v", "x", "z"].contains(event.charactersIgnoringModifiers?.lowercased() ?? "") { return nil }
+                }
+                if event.keyCode == 36, event.modifierFlags.contains(.command), self.paragraph != nil {
+                    self.finishText()
+                    return nil
+                }
+                if event.keyCode == 53, self.field != nil || self.paragraph != nil {
                     self.finishText(cancel: true)
                     return nil
                 }
@@ -389,7 +457,8 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
             if event.type == .leftMouseDown {
                 self.clickStart = nil
                 if let field = self.field, field.bounds.contains(field.convert(event.locationInWindow, from: nil)) { return event }
-                self.finishText()
+                if let layer = self.paragraph, layer.bounds.contains(layer.convert(event.locationInWindow, from: nil)) { return event }
+                guard self.finishText() else { return nil }
                 if self.visibleRect.contains(p), event.clickCount == 1, self.input?.tool == .select {
                     self.clickStart = p
                     // A native PDFKit tracking loop can consume mouse-up itself.
@@ -398,20 +467,20 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
                               let window = self.window else { return }
                         self.clickStart = nil
                         let end = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-                        if hypot(p.x - end.x, p.y - end.y) < 3 { self.selectWord(at: p) }
+                        if hypot(p.x - end.x, p.y - end.y) < 3 { self.selectParagraph(at: p) }
                     }
                 }
             } else if let start = self.clickStart {
                 self.clickStart = nil
                 if hypot(p.x - start.x, p.y - start.y) < 3 {
-                    DispatchQueue.main.async { [weak self] in self?.selectWord(at: p) }
+                    DispatchQueue.main.async { [weak self] in self?.selectParagraph(at: p) }
                 }
             }
             return event
         }
     }
 
-    private func selectWord(at location: CGPoint) {
+    private func selectParagraph(at location: CGPoint) {
         guard let input, input.tool == .select, let page = page(for: location, nearest: false) else { return }
         let p = convert(location, to: page)
         if let mark = page.annotation(at: p), !["Highlight", "Underline", "StrikeOut"].contains(mark.type ?? "") {
@@ -420,24 +489,73 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
             }
             return
         }
-        guard input.studio.document.allowsDocumentChanges,
-              let selection = page.selectionForWord(at: p), let word = selection.string,
-              !word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let box = selection.bounds(for: page)
-        guard box.insetBy(dx: -1, dy: -1).contains(p) else { return }
-        let index = input.studio.document.index(for: page)
-        let range = selection.range(at: 0, on: page)
-        let cursor = page.characterIndex(at: p)
-        let caret = NSLocationInRange(cursor, range) ? cursor - range.location : 0
-        clearSelection()
-        beginText(on: page, rect: box, value: word, size: box.height * 0.85, caret: caret) { [weak self] next in
-            guard next != word else { return }
+        guard input.studio.document.allowsDocumentChanges, let host = documentView else { return }
+        do {
+            guard let block = try input.studio.paragraph(on: page, at: p) else { return }
+            clearSelection()
+            let layer = ParagraphLayer(block)
+            host.addSubview(layer, positioned: .above, relativeTo: nil)
+            paragraph = layer
+            positionParagraph()
+            let editor = layer.editor
+            editor.delegate = self
+            window?.makeFirstResponder(editor)
+            let local = editor.convert(location, from: self)
+            editor.setSelectedRange(NSRange(location: min(editor.characterIndexForInsertion(at: local), editor.string.utf16.count), length: 0))
+        } catch { input.message(error.localizedDescription) }
+    }
+
+    private var paragraph: ParagraphLayer?
+
+    private func positionParagraph() {
+        guard let layer = paragraph, let host = layer.superview else { return }
+        let rect = layer.block.frame
+        let height = max(rect.height, layer.contentHeight)
+        let pageBox = CGRect(x: rect.minX, y: rect.maxY - height, width: rect.width, height: height)
+        layer.frame = host.convert(convert(pageBox, from: layer.block.source), from: self)
+        // The PDF document view may already be magnified. Use its coordinate
+        // conversion exactly once, keeping TextKit in PDF points at every zoom.
+        layer.bounds = CGRect(origin: .zero, size: pageBox.size)
+        layer.editor.frame = layer.bounds
+        layer.needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        positionParagraph()
+    }
+
+    func textDidChange(_ notification: Notification) {
+        positionParagraph()
+    }
+
+    private func endParagraph(cancel: Bool) -> Bool {
+        guard let layer = paragraph, let input else { return true }
+        let block = layer.block
+        let scrollOrigin = documentView?.enclosingScrollView?.contentView.bounds.origin
+        let text = layer.editor.attributedString()
+        let changed = !cancel && text.string != block.text.string
+        paragraph = nil
+        if changed {
             do {
-                try input.studio.replaceWord(on: page, selection: selection, with: next)
-                self?.layoutDocumentView()
-                if let saved = input.studio.document.page(at: index) { self?.go(to: box, on: saved) }
-            } catch { input.message(error.localizedDescription) }
+                try input.studio.replace(block, with: text)
+            } catch {
+                paragraph = layer
+                input.message(error.localizedDescription)
+                return false
+            }
         }
+        layer.editor.delegate = nil
+        layer.removeFromSuperview()
+        if changed {
+            layoutDocumentView()
+            if let scrollOrigin, let scroll = documentView?.enclosingScrollView {
+                scroll.contentView.scroll(to: scrollOrigin)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            documentView?.needsDisplay = true
+        }
+        return true
     }
 
     private func editAnnotation(_ mark: PDFAnnotation, page: PDFPage, input: PDFSurface) {
@@ -447,12 +565,12 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
     }
 
     private func beginText(on page: PDFPage, rect: CGRect, value: String, size: CGFloat,
-                           caret: Int? = nil, commit: @escaping (String) -> Void) {
+                           commit: @escaping (String) -> Void) {
         guard let host = documentView else { return }
         finishText()
         let area = host.convert(convert(rect, from: page), from: self)
         let field = NSTextField(string: value)
-        field.font = .systemFont(ofSize: max(11, size * scaleFactor))
+        field.font = .systemFont(ofSize: size * area.height / max(rect.height, 1))
         field.isBezeled = false
         field.backgroundColor = .white
         field.textColor = .black
@@ -460,7 +578,7 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
         field.usesSingleLineMode = true
         field.focusRingType = .exterior
         let width = min(host.bounds.width, max(160, area.width + 30))
-        let height = max(22, field.intrinsicContentSize.height)
+        let height = max(area.height, field.intrinsicContentSize.height)
         field.frame = CGRect(x: min(area.minX, host.bounds.maxX - width), y: area.midY - height / 2,
                              width: width, height: height)
         field.delegate = self
@@ -468,13 +586,13 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
         self.field = field
         commitText = commit
         window?.makeFirstResponder(field)
-        if let caret { field.currentEditor()?.selectedRange = NSRange(location: min(caret, (value as NSString).length), length: 0) }
     }
 
     func controlTextDidEndEditing(_ obj: Notification) { finishText() }
 
-    func finishText(cancel: Bool = false) {
-        guard let editor = field else { return }
+    @discardableResult func finishText(cancel: Bool = false) -> Bool {
+        guard endParagraph(cancel: cancel) else { return false }
+        guard let editor = field else { return true }
         let text = editor.currentEditor()?.string ?? editor.stringValue
         let commit = commitText
         field = nil
@@ -482,6 +600,7 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
         editor.delegate = nil
         editor.removeFromSuperview()
         if !cancel { commit?(text) }
+        return true
     }
 
 
@@ -494,6 +613,8 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
     private var liveInk: InkOverlay?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
+        if let layer = paragraph, let parent = layer.superview, let superview,
+           let hit = layer.hitTest(parent.convert(point, from: superview)) { return hit }
         let hit = super.hitTest(point)
         if let field, let hit, hit === field || hit.isDescendant(of: field) { return hit }
         guard hit != nil, let input, input.tool != .select, !(hit is NSScroller) else { return hit }
@@ -657,6 +778,62 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
             mark.color = .clear
             return mark
         }
+    }
+}
+
+private final class ParagraphEditor: NSTextView {
+    private let edits = UndoManager()
+    override var undoManager: UndoManager? { edits }
+}
+
+private final class ParagraphLayer: NSView {
+    let block: PDFParagraph
+    let editor: NSTextView
+    override var isFlipped: Bool { true }
+
+    init(_ block: PDFParagraph) {
+        self.block = block
+        editor = ParagraphEditor(frame: CGRect(origin: .zero, size: block.frame.size))
+        super.init(frame: .zero)
+        editor.isRichText = true
+        editor.importsGraphics = false
+        editor.allowsUndo = true
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.drawsBackground = false
+        editor.insertionPointColor = .systemBlue
+        editor.focusRingType = .none
+        editor.textContainerInset = .zero
+        editor.isHorizontallyResizable = false
+        editor.isVerticallyResizable = false
+        editor.textContainer?.lineFragmentPadding = 0
+        editor.textContainer?.widthTracksTextView = false
+        editor.textContainer?.heightTracksTextView = false
+        editor.textContainer?.containerSize = CGSize(width: block.frame.width, height: .greatestFiniteMagnitude)
+        editor.textStorage?.setAttributedString(block.text)
+        editor.typingAttributes = block.text.attributes(at: 0, effectiveRange: nil)
+        addSubview(editor)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    var contentHeight: CGFloat {
+        guard let layout = editor.layoutManager, let container = editor.textContainer else { return block.frame.height }
+        layout.ensureLayout(for: container)
+        return max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.translateBy(x: -block.frame.minX, y: block.frame.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.clip(to: block.lineRects)
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(block.frame)
+        block.drawBackground(context)
     }
 }
 
