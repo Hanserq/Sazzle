@@ -149,6 +149,8 @@ jobs:
     needs: [build-macos-native, build-desktop]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -158,12 +160,32 @@ jobs:
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
 
+      - name: Prepare Release Notes
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          python3 - <<'PY' > release-body.md
+          import os, pathlib, re
+          tag = os.environ["RELEASE_TAG"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8") if pathlib.Path("CHANGELOG.md").exists() else ""
+          pat = rf"(?ms)^##\s+{re.escape(tag)}\s*\n(.*?)(?=^##\s+v|\Z)"
+          m = re.search(pat, text)
+          if m:
+              body = m.group(1).strip()
+              body = re.sub(r"\n---\s*$", "", body).strip()
+              print(body)
+          else:
+              print(f"### What's New in Sazzle {tag}\n\nCross-platform release for macOS (Apple Silicon Swift + Intel), Windows 10/11/12 (x64/ARM64/x86), and Linux (x64/ARM64).")
+          print("\n---\nVerify checksums with `SHA256SUMS.txt` · Website: https://hanserq.github.io/Sazzle/")
+          PY
+
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-          name: Sazzle ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          body_path: release-body.md
           draft: false
           prerelease: false
-          generate_release_notes: true
+          generate_release_notes: false
           files: release-assets/*
