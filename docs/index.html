@@ -273,6 +273,38 @@ html[data-theme="dark"] .arch-badge{color:#F6B5C6}
   background:var(--surface-2);border:1px solid var(--line);
 }
 .pkg-alt:hover{border-color:var(--accent)}
+.dl-trust-bar{
+  grid-column:1 / -1;border-top:1px solid var(--line);padding-top:18px;margin-top:4px;
+  display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:stretch;
+}
+@media(max-width:820px){.dl-trust-bar{grid-template-columns:1fr}}
+.trust-card{
+  background:var(--surface-2);border:1px solid var(--line);border-radius:16px;padding:14px 16px;
+  display:flex;flex-direction:column;gap:8px;min-width:0;
+}
+.trust-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;font-weight:700}
+.trust-badges{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.sha-pill{
+  font-family:var(--mono);font-size:11px;padding:4px 9px;border-radius:999px;
+  background:var(--surface);border:1px solid var(--line);color:var(--muted);
+  cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:border-color .15s,color .15s;
+}
+.sha-pill:hover{border-color:var(--accent);color:var(--text)}
+.cmd-row{
+  display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);
+  border-radius:12px;padding:8px 10px;
+}
+.cmd-code{
+  font-family:var(--mono);font-size:11.5px;color:var(--text);white-space:nowrap;
+  overflow-x:auto;flex:1;scrollbar-width:thin;user-select:all;
+}
+.copy-btn{
+  flex-shrink:0;font-size:11.5px;font-weight:700;padding:6px 11px;border-radius:9px;
+  background:var(--surface-2);border:1px solid var(--line);color:var(--text);cursor:pointer;
+}
+.copy-btn:hover{border-color:var(--accent);color:var(--accent)}
+.trust-note{font-size:12.5px;color:var(--muted);line-height:1.5}
+.trust-note strong{color:var(--text)}
 
 /* FAQ & Footer */
 .faq-list{max-width:820px;margin:0 auto;display:flex;flex-direction:column;gap:10px}
@@ -310,7 +342,7 @@ footer{border-top:1px solid var(--line);padding:34px 0 48px;margin-top:30px}
 <main id="top">
   <section class="hero">
     <div class="wrap">
-      <span class="eyebrow"><span class="dot"></span><span id="release-pill">Version 1.0.2 · macOS · Windows · Linux · MIT Open Source</span></span>
+      <span class="eyebrow"><span class="dot"></span><span id="release-pill">Version 1.0.3 · macOS · Windows · Linux · MIT Open Source</span></span>
       <h1>Any file on your screen, <em>transformed in one flick.</em></h1>
       <p class="lede">
         Sazzle floats a quiet glass radial orb next to your cursor. Drag photos, PDFs, Office docs, videos, or archives onto the wheel to convert, compress cleanly, summarize, or open full PDF Craft and Lightroom-grade Photo Studios — 100% locally.
@@ -472,6 +504,33 @@ footer{border-top:1px solid var(--line);padding:34px 0 48px;margin-top:30px}
         <div style="display:flex;flex-direction:column;gap:10px;align-items:flex-start">
           <a class="btn btn-primary" id="primary-dl" href="https://github.com/Hanserq/Sazzle/releases/latest">Download Recommended</a>
           <div style="display:flex;gap:8px;flex-wrap:wrap" id="secondary-links"></div>
+        </div>
+        <div class="dl-trust-bar" id="dl-trust-bar">
+          <div class="trust-card">
+            <div class="trust-head">
+              <span id="verified-cmd-label">1-Click Verified Install (Checks SHA-256)</span>
+              <span class="trust-badges">
+                <button type="button" class="sha-pill" id="dl-sha-badge" title="Copy full SHA-256 hash">SHA-256: loading...</button>
+                <a class="sha-pill" id="provenance-link" href="https://github.com/Hanserq/Sazzle/attestations" target="_blank" rel="noreferrer">Sigstore Provenance</a>
+              </span>
+            </div>
+            <div class="cmd-row">
+              <code class="cmd-code" id="verified-cmd-text">Loading verified command...</code>
+              <button type="button" class="copy-btn" id="copy-cmd-btn">Copy</button>
+            </div>
+            <p class="trust-note" id="verified-cmd-sub">Downloads directly from GitHub Releases and verifies the cryptographic SHA-256 digest before launch.</p>
+          </div>
+          <div class="trust-card">
+            <div class="trust-head">
+              <span id="safety-tip-title">Browser Warning &amp; OS Trust Guide</span>
+              <span class="sha-pill" id="dl-size-pill" style="cursor:default">Size: --</span>
+            </div>
+            <p class="trust-note" id="os-safety-tip">Unsigned open-source binaries trigger SmartScreen or Gatekeeper until code-signing reputation builds. Every release ships SHA-256 checksums &amp; GitHub Build Provenance.</p>
+            <div class="trust-badges">
+              <a class="pkg-alt" id="checksums-link" href="https://github.com/Hanserq/Sazzle/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noreferrer">SHA256SUMS.txt</a>
+              <a class="pkg-alt" href="https://github.com/Hanserq/Sazzle/attestations" target="_blank" rel="noreferrer">Verify Provenance</a>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -834,13 +893,115 @@ function renderPackages(filter, recId) {
   `).join("");
 }
 
+const assetMetaMap = new Map();
+
+function formatBytes(bytes) {
+  if (!bytes || !Number.isFinite(bytes)) return "--";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function verifiedInstallCommand(rec, det) {
+  const f = rec.primaryName;
+  const base = "https://github.com/" + REPO + "/releases/latest/download";
+  if (det.os === "windows") {
+    const launch = f.endsWith(".zip")
+      ? "$d=Join-Path $env:LOCALAPPDATA 'Sazzle';Expand-Archive $p $d -Force;explorer $d"
+      : "Start-Process $p";
+    return (
+      "$ProgressPreference='SilentlyContinue';" +
+      "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072;" +
+      "$f='" + f + "';$b='" + base + "';$p=Join-Path $env:TEMP $f;" +
+      "iwr \"$b/$f\" -OutFile $p;" +
+      "$m=((irm \"$b/SHA256SUMS.txt\") -split '\\r?\\n'|Where-Object{$_.Trim()-match('(^|\\s|/)'+[regex]::Escape($f)+'$')}|Select-Object -First 1);" +
+      "if($m -notmatch '([0-9a-fA-F]{64})' -or ((Get-FileHash $p -Algorithm SHA256).Hash -ne $matches[1].ToUpper())){Remove-Item $p -Force;throw 'SHA-256 verification failed'};" +
+      "Write-Host 'Verified SHA-256 OK' -ForegroundColor Green;" +
+      launch
+    );
+  }
+  if (det.os === "macos") {
+    return "f='" + f + "' && b='" + base + "' && cd /tmp && curl -fsSL \"$b/$f\" -o \"$f\" && h=$(curl -fsSL \"$b/SHA256SUMS.txt\" | awk -v f=\"$f\" '{sub(/^(\\*|\\.\\/)/,\"\",$2);if($2==f){print $1;exit}}') && [ -n \"$h\" ] && echo \"$h  $f\" | shasum -a 256 -c - && open \"$f\"";
+  }
+  const launchLinux = f.endsWith(".tar.gz")
+    ? "mkdir -p \"$HOME/.local/opt/sazzle\" && tar -xzf \"$f\" -C \"$HOME/.local/opt/sazzle\" && echo \"Extracted to $HOME/.local/opt/sazzle\""
+    : "chmod +x \"$f\" && \"./$f\"";
+  return "f='" + f + "' && b='" + base + "' && cd /tmp && curl -fsSL \"$b/$f\" -o \"$f\" && h=$(curl -fsSL \"$b/SHA256SUMS.txt\" | awk -v f=\"$f\" '{sub(/^(\\*|\\.\\/)/,\"\",$2);if($2==f){print $1;exit}}') && [ -n \"$h\" ] && echo \"$h  $f\" | sha256sum -c - && " + launchLinux;
+}
+
+function updateTrustPanel(rec, det) {
+  const meta = assetMetaMap.get(rec.primaryName);
+  const sha = meta && meta.digest ? String(meta.digest).replace(/^sha256:/i, "") : "";
+  const shaBtn = document.getElementById("dl-sha-badge");
+  const sizePill = document.getElementById("dl-size-pill");
+  const cmdLabel = document.getElementById("verified-cmd-label");
+  const cmdText = document.getElementById("verified-cmd-text");
+  const cmdSub = document.getElementById("verified-cmd-sub");
+  const copyBtn = document.getElementById("copy-cmd-btn");
+  const tipTitle = document.getElementById("safety-tip-title");
+  const tipBody = document.getElementById("os-safety-tip");
+  const sumsLink = document.getElementById("checksums-link");
+  const provLink = document.getElementById("provenance-link");
+
+  if (sizePill) sizePill.textContent = meta && meta.size ? `Size: ${formatBytes(meta.size)}` : "Size: GitHub Release";
+  if (sumsLink) sumsLink.href = assetUrl("SHA256SUMS.txt");
+  if (provLink) provLink.href = `https://github.com/${REPO}/attestations`;
+
+  if (shaBtn) {
+    shaBtn.textContent = sha ? `SHA-256: ${sha.slice(0, 12)}...` : "SHA-256: verify via Sums";
+    shaBtn.title = sha ? `Click to copy full SHA-256: ${sha}` : "Open SHA256SUMS.txt";
+    shaBtn.onclick = async () => {
+      if (!sha) {
+        window.open(assetUrl("SHA256SUMS.txt"), "_blank", "noreferrer");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(sha);
+        shaBtn.textContent = "Copied full SHA-256";
+        setTimeout(() => { shaBtn.textContent = `SHA-256: ${sha.slice(0, 12)}...`; }, 1800);
+      } catch {}
+    };
+  }
+
+  const cmd = verifiedInstallCommand(rec, det);
+  if (cmdText) cmdText.textContent = cmd;
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(cmd);
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 1800);
+      } catch {}
+    };
+  }
+
+  if (det.os === "windows") {
+    if (cmdLabel) cmdLabel.textContent = "1-Click PowerShell Verified Install (Windows)";
+    if (cmdSub) cmdSub.innerHTML = "Open <strong>PowerShell</strong>, paste &amp; press Enter. Verifies <code>SHA256SUMS.txt</code> and skips Edge's <em>isn't commonly downloaded</em> quarantine.";
+    if (tipTitle) tipTitle.textContent = "If Edge / SmartScreen warns on browser download";
+    if (tipBody) tipBody.innerHTML = "In Edge Downloads click <strong>... -&gt; Keep -&gt; Show more -&gt; Keep anyway</strong>. On Defender SmartScreen click <strong>More info -&gt; Run anyway</strong>. Built transparently by GitHub Actions with SLSA Provenance.";
+  } else if (det.os === "macos") {
+    if (cmdLabel) cmdLabel.textContent = "1-Click Terminal Verified Install (macOS)";
+    if (cmdSub) cmdSub.innerHTML = "Verifies <code>SHA256SUMS.txt</code> via <code>shasum -a 256</code>, then opens the image.";
+    if (tipTitle) tipTitle.textContent = "Gatekeeper first-launch note";
+    if (tipBody) tipBody.innerHTML = "Unsigned MIT open-source builds: if macOS pauses first open, go to <strong>System Settings -&gt; Privacy &amp; Security -&gt; Open Anyway</strong> (or verify provenance via <code>gh attestation verify</code>).";
+  } else {
+    if (cmdLabel) cmdLabel.textContent = "1-Click Verified Terminal Install (Linux)";
+    if (cmdSub) cmdSub.innerHTML = "Verifies <code>SHA256SUMS.txt</code> via <code>sha256sum</code> before launching.";
+    if (tipTitle) tipTitle.textContent = "Linux packaging & verification";
+    if (tipBody) tipBody.innerHTML = "Prefer Debian packages? Download <code>.deb</code> above and verify against <strong>SHA256SUMS.txt</strong> or <strong>GitHub Build Provenance</strong>.";
+  }
+}
+
 async function initDownloads() {
   try {
     const resp = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`);
     if (resp.ok) {
       const rel = await resp.json();
       document.getElementById("release-pill").textContent = `${rel.tag_name} · macOS · Windows · Linux · MIT Open Source`;
-      for (const a of rel.assets || []) assetMap.set(a.name, a.browser_download_url);
+      for (const a of rel.assets || []) {
+        assetMap.set(a.name, a.browser_download_url);
+        assetMetaMap.set(a.name, a);
+      }
     }
   } catch {}
   const det = await detectDevice();
@@ -858,6 +1019,7 @@ async function initDownloads() {
     ...rec.alts.map((a) => `<a class="pkg-alt" href="${assetUrl(a.name)}">${a.label}</a>`),
     `<a class="pkg-alt" href="${RELEASES_PAGE}" target="_blank" rel="noreferrer">Release Notes</a>`
   ].join("");
+  updateTrustPanel(rec, det);
 
   let filter = "all";
   renderPackages(filter, rec.id);

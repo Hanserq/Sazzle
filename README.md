@@ -34,18 +34,41 @@
 
 ## Install
 
-### Option 1: Download Prebuilt Installer
+### Option 1: Verified 1-Line Terminal Install (Recommended)
 
-1. Visit **[hanserq.github.io/Sazzle](https://hanserq.github.io/Sazzle/)** (auto-detects your OS & CPU) or pick your package on **[Releases](https://github.com/Hanserq/Sazzle/releases/latest)**:
+Verifies `SHA256SUMS.txt` automatically before launch and avoids browser quarantine warnings (such as Microsoft Edge's *"isn't commonly downloaded"* prompt on Windows):
+
+**Windows 10/11/12 (`x64`, PowerShell):**
+
+```powershell
+$ProgressPreference='SilentlyContinue';[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072;$f='Sazzle-windows-x64-setup.exe';$b='https://github.com/Hanserq/Sazzle/releases/latest/download';$p=Join-Path $env:TEMP $f;iwr "$b/$f" -OutFile $p;$m=((irm "$b/SHA256SUMS.txt") -split '\r?\n'|Where-Object{$_.Trim()-match('(^|\s|/)'+[regex]::Escape($f)+'$')}|Select-Object -First 1);if($m -notmatch '([0-9a-fA-F]{64})' -or ((Get-FileHash $p -Algorithm SHA256).Hash -ne $matches[1].ToUpper())){Remove-Item $p -Force;throw 'SHA-256 verification failed'};Write-Host 'Verified SHA-256 OK' -ForegroundColor Green;Start-Process $p
+```
+
+**macOS Apple Silicon (`M1–M4+`):**
+
+```bash
+f="Sazzle-macOS-arm64.dmg" && b="https://github.com/Hanserq/Sazzle/releases/latest/download" && cd /tmp && curl -fsSL "$b/$f" -o "$f" && h=$(curl -fsSL "$b/SHA256SUMS.txt" | awk -v f="$f" '{sub(/^(\*|\.\/)/,"",$2);if($2==f){print $1;exit}}') && [ -n "$h" ] && echo "$h  $f" | shasum -a 256 -c - && open "$f"
+```
+
+**Linux (`x64` AppImage):**
+
+```bash
+f="Sazzle-linux-x64.AppImage" && b="https://github.com/Hanserq/Sazzle/releases/latest/download" && cd /tmp && curl -fsSL "$b/$f" -o "$f" && h=$(curl -fsSL "$b/SHA256SUMS.txt" | awk -v f="$f" '{sub(/^(\*|\.\/)/,"",$2);if($2==f){print $1;exit}}') && [ -n "$h" ] && echo "$h  $f" | sha256sum -c - && chmod +x "$f" && "./$f"
+```
+
+### Option 2: Download Prebuilt Installer
+
+1. Visit **[hanserq.github.io/Sazzle](https://hanserq.github.io/Sazzle/)** (auto-detects your OS & CPU, shows live SHA-256 hashes & file sizes) or pick your package on **[Releases](https://github.com/Hanserq/Sazzle/releases/latest)**:
    - **macOS Apple Silicon (`M1–M4+`):** `Sazzle-macOS-arm64.dmg` or `Sazzle-macOS-arm64.zip`
    - **macOS Intel (`x64`):** `Sazzle-macos-x64.dmg` or `Sazzle-macos-x64.zip`
    - **Windows 10/11/12 (`x64`, `ARM64`, `x86`):** `Sazzle-windows-<arch>-setup.exe`, `.msi`, or `-portable.zip`
    - **Linux (`x64`, `ARM64`):** `Sazzle-linux-<arch>.AppImage`, `.deb`, or `.tar.gz`
-2. **First-time launch note:** Because Sazzle is free, independent open-source software without paid signing certificates:
-   - On **macOS**, drag **Sazzle.app** to `/Applications`. If Gatekeeper warns on first launch, open **System Settings → Privacy & Security** and click **Open Anyway**.
-   - On **Windows**, click **More info → Run anyway** if SmartScreen prompts on a fresh `.exe`.
+2. **Browser / OS warning note:** Until code-signing reputation builds on free open-source releases:
+   - **Microsoft Edge / Chrome:** Click **`...` → Keep → Show more → Keep anyway** if Edge shows *"isn't commonly downloaded"*.
+   - **Windows Defender SmartScreen:** Click **More info → Run anyway** on a fresh `.exe`.
+   - **macOS Gatekeeper:** Drag **Sazzle.app** to `/Applications`. If macOS warns on first launch, open **System Settings → Privacy & Security → Open Anyway**.
 
-### Option 2: Build from Source
+### Option 3: Build from Source
 
 **macOS Native Swift (`arm64`):**
 
@@ -66,9 +89,11 @@ npm install
 npm run tauri build
 ```
 
-## Verify Checksums
+## Security, Checksums & Provenance
 
-Every release ships with `SHA256SUMS.txt` generated during GitHub Actions packaging. Check full release notes in [CHANGELOG.md](CHANGELOG.md).
+- **SHA-256 Checksums:** Every release ships with `SHA256SUMS.txt` generated during GitHub Actions packaging. Check full release notes in [CHANGELOG.md](CHANGELOG.md).
+- **SLSA Build Provenance (Sigstore):** Releases starting at `v1.0.3` emit cryptographic build attestations via `actions/attest-build-provenance@v2` (verify locally with `gh attestation verify <file> --owner Hanserq` or view [Attestations](https://github.com/Hanserq/Sazzle/attestations)).
+- **Windows Authenticode CI Hook:** Maintainers can supply repository secrets `WINDOWS_CERTIFICATE` (base64 `.pfx`) and `WINDOWS_CERTIFICATE_PASSWORD` (for example via free open-source [SignPath.io](https://signpath.io/) or an OV/EV cert); [.github/workflows/release.yml](.github/workflows/release.yml) automatically runs `signtool.exe` on all `.exe` and `.msi` assets before packaging.
 
 ## License
 

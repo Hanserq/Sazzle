@@ -7,12 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.0.3)"
         required: false
-        default: "v1.0.0"
+        default: "v1.0.3"
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-macos-native:
@@ -102,6 +104,33 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: npm run tauri build -- --target ${{ matrix.rust_target }} ${{ matrix.bundle_args }}
 
+      - name: Sign Windows binaries (if WINDOWS_CERTIFICATE secret configured)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WIN_PFX_B64: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WIN_PFX_PWD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_PFX_B64)) {
+            Write-Host "No WINDOWS_CERTIFICATE secret set; skipping Authenticode signing."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found" }
+          $pfx = "$env:RUNNER_TEMP\sazzle-win.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIN_PFX_B64))
+          $bundleDir = "sazzle-desktop\src-tauri\target\${{ matrix.rust_target }}\release"
+          $targets = @(
+            Get-ChildItem "$bundleDir\sazzle-desktop.exe" -ErrorAction SilentlyContinue
+            Get-ChildItem "$bundleDir\bundle\nsis\*.exe" -ErrorAction SilentlyContinue
+            Get-ChildItem "$bundleDir\bundle\msi\*.msi" -ErrorAction SilentlyContinue
+          ) | Where-Object { $_ -ne $null }
+          foreach ($f in $targets) {
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:WIN_PFX_PWD $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+
       - name: Collect standardized release assets
         shell: bash
         run: |
@@ -159,6 +188,11 @@ jobs:
       - name: Generate SHA-256 Checksums
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
+
+      - name: Attest Build Provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release-assets/*'
 
       - name: Prepare Release Notes
         env:

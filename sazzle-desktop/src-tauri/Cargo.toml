@@ -1,6 +1,6 @@
 [package]
 name = "sazzle-desktop"
-version = "1.0.2"
+version = "1.0.3"
 description = "Cross-platform Sazzle floating conversion orb & media studio"
 authors = ["Hanserq"]
 license = "MIT"

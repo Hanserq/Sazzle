@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.3
+
+### What's New in Sazzle v1.0.3
+
+- **Verified 1-Click Terminal & PowerShell Installs:** Added live file sizes, `SHA-256` copy pills, and one-line verified install commands (`Invoke-WebRequest` + `Get-FileHash` on Windows; `curl` + `shasum`/`sha256sum` on macOS and Linux) on the [download site](https://hanserq.github.io/Sazzle/) so users can verify hashes automatically and skip Edge's *"isn't commonly downloaded"* quarantine.
+- **Sigstore GitHub Build Provenance:** Automated SLSA provenance attestations (`actions/attest-build-provenance@v2`) for every release artifact (`gh attestation verify`).
+- **Turnkey Windows Authenticode CI Signing:** Added optional `signtool.exe` signing in [release.yml](.github/workflows/release.yml) (`WINDOWS_CERTIFICATE` + `WINDOWS_CERTIFICATE_PASSWORD` secrets), ready for SignPath.io free OSS signing or commercial OV/EV certificates.
+
+---
+
 ## v1.0.2
 
 ### What's New in Sazzle v1.0.2

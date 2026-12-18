@@ -140,7 +140,7 @@ public final class UpdateChecker: ObservableObject {
     }
 
     public init(
-        currentVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2",
+        currentVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3",
         defaults: UserDefaults = .standard
     ) {
         self.currentVersion = currentVersion
