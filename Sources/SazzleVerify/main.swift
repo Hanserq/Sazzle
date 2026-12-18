@@ -176,6 +176,57 @@ struct SazzleVerifyRunner {
             try check(rendered.width == 150 && rendered.height == 300, "cropped output matches dimensions")
         }
 
+        await runTest("Lightroom & Snapseed Photo Studio (LUT HSL, curves, selective points, heal, histogram, auto tone)") {
+            // Create a vivid 120x80 sky+skin+shadow gradient test photo
+            var rgba = [UInt8](repeating: 255, count: 120 * 80 * 4)
+            for y in 0..<80 {
+                for x in 0..<120 {
+                    let i = (y * 120 + x) * 4
+                    rgba[i]     = UInt8(min(255, 30 + x * 2))
+                    rgba[i + 1] = UInt8(min(255, 40 + y * 2))
+                    rgba[i + 2] = y < 40 ? 220 : 65
+                    rgba[i + 3] = 255
+                }
+            }
+            let src = ImageEngine.makeCGImage(rgba: rgba, width: 120, height: 80)!
+            let hist = PhotoEditorEngine.histogram(for: src)
+            try check(hist.red.count == 64 && hist.luma.count == 64, "histogram has 64 bins")
+            let auto = PhotoEditorEngine.autoTone(for: src)
+            var edits = EditorEdits.identity
+            edits.adjust = auto
+            edits.adjust.whites = 12
+            edits.adjust.blacks = -8
+            edits.adjust.texture = 25
+            edits.adjust.clarity = 30
+            edits.adjust.ambiance = 28
+            edits.adjust.dehaze = 18
+            edits.adjust.fade = 10
+            edits.adjust.noiseReduction = 15
+            edits.adjust.grain = 12
+            edits.adjust.shadowHue = 200
+            edits.adjust.shadowSat = 25
+            edits.adjust.highlightHue = 40
+            edits.adjust.highlightSat = 25
+            edits.adjust.curve = ToneCurveAdjust(blacks: 5, shadows: 8, midtones: 10, highlights: -6, whites: 4)
+            edits.adjust.hsl.saturation[HSLBand.blue.rawValue] = -40
+            edits.adjust.hsl.hue[HSLBand.orange.rawValue] = 25
+            edits.straighten = 3.5
+            edits.perspectiveV = 6.0
+            edits.selectivePoints = [SelectiveControlPoint(x: 0.5, y: 0.3, radius: 0.35, brightness: 20, contrast: 15, saturation: 20, structure: 25)]
+            edits.healSpots = [HealSpot(x: 0.5, y: 0.5, sourceX: 0.6, sourceY: 0.5, radius: 0.05)]
+
+            let proOut = PhotoEditorEngine.render(src, edits: edits)
+            try check(proOut.width == 120 && proOut.height == 80, "Lightroom/Snapseed full pipeline renders clean dimensions")
+            let presetDir = dir.appendingPathComponent("presets")
+            let custom = EditorLook(id: "pro-test", label: "Pro Test", adjust: edits.adjust)
+            EditorLooks.saveCustomPresets([custom], in: presetDir)
+            try check(EditorLooks.loadCustomPresets(in: presetDir).first?.label == "Pro Test", "custom presets persist")
+            let srcURL = dir.appendingPathComponent("pro.png")
+            try ImageEngine.encodeData(src, format: "png", quality: 100).data.write(to: srcURL)
+            let exported = try PhotoEditorEngine.saveEdited(input: srcURL, edits: edits, outDir: dir, quality: 88, format: "jpg")
+            try check(exported.pathExtension == "jpg" && FileManager.default.fileExists(atPath: exported.path), "format override exports jpg")
+        }
+
         await runTest("PDF Studio vector paragraph editing, reflow and undo") {
             try await MainActor.run {
                 let ink = ImageEngine.makeCGImage(rgba: [255,255,255,255, 0,0,0,255, 0,0,0,0], width: 3, height: 1)!
@@ -534,6 +585,27 @@ struct SazzleVerifyRunner {
             let sig = PDFStudio.SignaturePreset(name: "Alex", strokes: [[CGPoint(x: 10, y: 10), CGPoint(x: 60, y: 30)]], imported: false)
             PDFStudio.saveSignaturePresets([sig], in: sigDir)
             try check(PDFStudio.loadSavedSignatures(in: sigDir) == [sig], "signature vault round-trips JSON")
+
+            // Multi-PDF tab queueing in OrbViewModel (never discard other PDFs)
+            let secondPDF = dir.appendingPathComponent("second.pdf")
+            try studio.exportData().write(to: secondPDF)
+            try await MainActor.run {
+                let vm = OrbViewModel(
+                    settingsStore: AppSettingsStore(directory: dir.appendingPathComponent("s")),
+                    historyStore: HistoryStore(directory: dir.appendingPathComponent("h")),
+                    moduleManager: ModuleManager(modelsDir: dir.appendingPathComponent("m"), toolsDir: dir.appendingPathComponent("t"))
+                )
+                vm.openPDFs(paths: [craftURL.path, secondPDF.path], toDownloads: false)
+                guard case .pdfEditor(let firstPath, _) = vm.sidePanel else {
+                    try check(false, "expected pdfEditor panel")
+                    return
+                }
+                try check(firstPath == craftURL.path && vm.consumePendingPDFPaths() == [secondPDF.path], "opening 2 PDFs preserves both tabs")
+                let thirdPDF = dir.appendingPathComponent("third.pdf")
+                try Data(contentsOf: secondPDF).write(to: thirdPDF)
+                vm.openPDFs(paths: [thirdPDF.path], toDownloads: false)
+                try check(vm.consumePendingPDFPaths() == [thirdPDF.path], "opening another PDF while open queues tab instead of discarding")
+            }
         }
 
         await runTest("PDF merge, numbers, watermark, rotate, split, compress, arrange") {
@@ -651,6 +723,61 @@ struct SazzleVerifyRunner {
             try check(est.count == 4, "4 compress level estimates")
             let out = try CompressEngine.compressFile(input: img, level: .strong, outDir: dir, ffmpegPath: nil)
             try check(FileManager.default.fileExists(atPath: out.path), "compressed output exists")
+
+            // Transparent PNG target compress must not bloat using uncompressed VP8L
+            var alphaPixels = [UInt8](repeating: 0, count: 160 * 160 * 4)
+            for y in 0..<160 {
+                for x in 0..<160 {
+                    let i = (y * 160 + x) * 4
+                    alphaPixels[i] = UInt8((x * 255) / 160)
+                    alphaPixels[i + 1] = UInt8((y * 255) / 160)
+                    alphaPixels[i + 2] = 200
+                    alphaPixels[i + 3] = (x + y) % 5 == 0 ? 180 : 255
+                }
+            }
+            let alphaURL = dir.appendingPathComponent("alpha.png")
+            let rawPNG = try ImageEngine.encodeData(ImageEngine.makeCGImage(rgba: alphaPixels, width: 160, height: 160)!, format: "png", quality: 100).data
+            try rawPNG.write(to: alphaURL)
+            let alphaCmp = try CompressEngine.compressFile(input: alphaURL, level: .balanced, outDir: dir, ffmpegPath: nil)
+            try check((alphaCmp.bytesAfter ?? UInt64.max) < UInt64(rawPNG.count), "transparent image compresses smaller (\(alphaCmp.bytesAfter ?? 0) < \(rawPNG.count))")
+
+            // Multi-frame animated GIF compression keeps all frames
+            let gifURL = dir.appendingPathComponent("anim.gif")
+            let gifData = NSMutableData()
+            let gifDest = CGImageDestinationCreateWithData(gifData, "com.compuserve.gif" as CFString, 4, nil)!
+            for k in 0..<4 {
+                CGImageDestinationAddImage(gifDest, makeTestImage(width: 120 + k * 2, height: 90), [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.2]] as CFDictionary)
+            }
+            try check(CGImageDestinationFinalize(gifDest), "created multi-frame gif")
+            try (gifData as Data).write(to: gifURL)
+            let gifCmp = try CompressEngine.compressFile(input: gifURL, level: .strong, outDir: dir, ffmpegPath: nil)
+            let gifSrc = CGImageSourceCreateWithURL(URL(fileURLWithPath: gifCmp.path) as CFURL, nil)!
+            try check(CGImageSourceGetCount(gifSrc) == 4, "animated GIF compression keeps all frames")
+
+            // Searchable PDF compression retains selectable text
+            let txtPDF = dir.appendingPathComponent("invoice.pdf")
+            var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+            let ctx = CGContext(txtPDF as CFURL, mediaBox: &box, nil)!
+            ctx.beginPDFPage(nil)
+            ctx.draw(makeTestImage(width: 400, height: 300), in: CGRect(x: 60, y: 200, width: 480, height: 360))
+            let attr = NSAttributedString(string: "Invoice #9941 Total", attributes: [.font: NSFont.systemFont(ofSize: 16)])
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: 60, y: 700)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.endPDFPage()
+            ctx.closePDF()
+            let pdfCmp = try CompressEngine.compressFile(input: txtPDF, level: .strong, outDir: dir, ffmpegPath: nil)
+            let reopenedPDF = PDFDocument(url: URL(fileURLWithPath: pdfCmp.path))
+            try check(reopenedPDF?.string?.contains("Invoice") == true, "compressed PDF preserves searchable text")
+
+            // ZIP Archive compression
+            let zipURL = dir.appendingPathComponent("bundle.zip")
+            try PureZipWriter.buildZipData(entries: [
+                PureZipWriter.InMemoryEntry(path: "doc.txt", data: Data(repeating: 65, count: 4096)),
+                PureZipWriter.InMemoryEntry(path: "img.png", data: rawPNG)
+            ], password: nil).write(to: zipURL)
+            let zipCmp = try CompressEngine.compressFile(input: zipURL, level: .balanced, outDir: dir, ffmpegPath: nil)
+            try check(FileManager.default.fileExists(atPath: zipCmp.path), "archive compression succeeds")
         }
 
         await runTest("Adversarial Submenu Anti-Jitter Matrix (all rings + motionless dwell + fast sweep)") {

@@ -427,6 +427,9 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         vm.orbMiniaturize = { [weak self] in
             self?.orbPanel.miniaturize(nil)
         }
+        vm.orbToggleFullscreen = { [weak self] in
+            self?.toggleEditorFullscreen()
+        }
         vm.onConversionFinished = { [weak self] _ in
             guard let self else { return }
             if !self.vm.settingsStore.stored.keepOrbVisible {
@@ -683,9 +686,28 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     private var preEditorOrbFrame: NSRect?
+    private var preFullscreenEditorFrame: NSRect?
+
+    private func toggleEditorFullscreen() {
+        guard vm.sidePanel.isEditor else { return }
+        let vf = activeVisibleFrame()
+        if let saved = preFullscreenEditorFrame {
+            preFullscreenEditorFrame = nil
+            vm.isEditorFullscreen = false
+            let clamped = ScreenLayout.clampOrigin(saved.origin, size: saved.size, visibleFrame: vf, edgePadding: 0)
+            orbPanel.setFrame(NSRect(origin: clamped, size: saved.size), display: true, animate: true)
+        } else {
+            preFullscreenEditorFrame = orbPanel.frame
+            vm.isEditorFullscreen = true
+            orbPanel.setFrame(vf, display: true, animate: true)
+        }
+        orbPanel.makeKey()
+    }
 
     private func resizeOrbWindow(for panel: ActiveSidePanel, preset: String) {
         if !panel.isEditor {
+            preFullscreenEditorFrame = nil
+            vm.isEditorFullscreen = false
             orbPanel.styleMask.remove(.resizable)
             orbPanel.minSize = .zero
         }
@@ -711,7 +733,10 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             )
             vm.panelPlacementSide = .trailing
         case .editor, .pdfEditor:
-            guard preEditorOrbFrame == nil else { return }
+            guard preEditorOrbFrame == nil else {
+                orbPanel.makeKey()
+                return
+            }
             preEditorOrbFrame = orbPanel.frame
             orbPanel.styleMask.insert(.resizable)
             orbPanel.minSize = NSSize(width: 900, height: 600)
@@ -1432,8 +1457,8 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
-            if case .pdfEditor = self.vm.sidePanel, event.window === self.orbPanel {
-                // Let PDFKit and text fields handle editing shortcuts and Escape.
+            if self.vm.sidePanel.isEditor, event.window === self.orbPanel {
+                // Let PDFKit, Photo Editor fields, and editor shortcuts work naturally.
                 return event
             }
             if flags == .command && chars == "," {

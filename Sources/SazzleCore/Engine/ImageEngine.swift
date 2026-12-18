@@ -185,10 +185,15 @@ public enum ImageEngine {
             return (data, fmt)
         case "png":
             let data = try encodeImageIO(image, typeIdentifier: UTType.png.identifier, quality: 1.0)
-            if let oxipngPath, let squeezed = tryOptimizePNG(data: data, oxipngPath: oxipngPath) {
-                return (squeezed, "png")
+            let oxi = oxipngPath ?? findSystemTool("oxipng")
+            var best = data
+            if let indexed = tryLosslessIndexedPNG(image, oxipngPath: oxi), indexed.count < best.count {
+                best = indexed
             }
-            return (data, "png")
+            if let oxi, let squeezed = tryOptimizePNG(data: best, oxipngPath: oxi), squeezed.count < best.count {
+                best = squeezed
+            }
+            return (best, "png")
         case "heic":
             let data = try encodeImageIO(image, typeIdentifier: "public.heic", quality: q)
             return (data, "heic")
@@ -231,6 +236,16 @@ public enum ImageEngine {
             """
             return (Data(svg.utf8), "svg")
         case "webp":
+            if let cwebp = findSystemTool("cwebp") {
+                let args: (URL, URL) -> [String] = { src, dst in
+                    quality >= 100
+                        ? ["-lossless", "-z", "9", src.path, "-o", dst.path]
+                        : ["-q", "\(max(1, min(100, quality)))", "-m", "6", "-mt", src.path, "-o", dst.path]
+                }
+                if let webp = try? encodeViaCLI(image: image, ext: "webp", toolPath: cwebp, argsBuilder: args), !webp.isEmpty {
+                    return (webp, "webp")
+                }
+            }
             return (try encodeWebPLossless(image), "webp")
         case "jxl":
             if let cjxl = findSystemTool("cjxl") {
@@ -247,7 +262,10 @@ public enum ImageEngine {
         guard let dest = CGImageDestinationCreateWithData(out, typeIdentifier as CFString, 1, nil) else {
             throw NSError(domain: "ImageEngine", code: 10, userInfo: [NSLocalizedDescriptionKey: "macOS cannot encode \(typeIdentifier)"])
         }
-        var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        var props: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality,
+            kCGImageDestinationEmbedThumbnail: false
+        ]
         if typeIdentifier == UTType.tiff.identifier {
             props[kCGImagePropertyTIFFCompression] = 5 // LZW lossless
         }
@@ -439,6 +457,38 @@ public enum ImageEngine {
         return outURL
     }
 
+    private static func tryLosslessIndexedPNG(_ image: CGImage, oxipngPath: String?) -> Data? {
+        guard image.width * image.height <= 4_000_000, let (_, _, rgba) = extractRGBA8(image) else { return nil }
+        // Quick exact-palette check (<= 256 colors) -> posterized 8-bit PNG reduces deflate size significantly
+        var seen = Set<UInt32>()
+        seen.reserveCapacity(260)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let key = (UInt32(rgba[i]) << 24) | (UInt32(rgba[i + 1]) << 16) | (UInt32(rgba[i + 2]) << 8) | UInt32(rgba[i + 3])
+            seen.insert(key)
+            if seen.count > 256 { return nil }
+        }
+        guard let cg = makeCGImage(rgba: rgba, width: image.width, height: image.height),
+              let data = try? encodeImageIO(cg, typeIdentifier: UTType.png.identifier, quality: 1.0) else { return nil }
+        if let oxi = oxipngPath, let squeezed = tryOptimizePNG(data: data, oxipngPath: oxi) {
+            return squeezed
+        }
+        return data
+    }
+
+    private static func posterizeRGBA(_ image: CGImage, levelsPerChannel: Int) -> CGImage {
+        guard levelsPerChannel >= 2 && levelsPerChannel < 255,
+              let (w, h, mut) = extractRGBA8(image) else { return image }
+        var rgba = mut
+        let step = 255.0 / Double(levelsPerChannel - 1)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            for c in 0..<3 {
+                let q = (Double(rgba[i + c]) / step).rounded() * step
+                rgba[i + c] = UInt8(max(0, min(255, Int(q))))
+            }
+        }
+        return makeCGImage(rgba: rgba, width: w, height: h) ?? image
+    }
+
     // MARK: - Target-Size & Lossless Compress
 
     private static func targetCompress(
@@ -449,10 +499,11 @@ public enum ImageEngine {
         oxipngPath: String?
     ) throws -> ConvertedItem {
         let inputSize = (try? FileManager.default.attributesOfItem(atPath: input.path)[.size] as? Int) ?? 0
+        let oxi = oxipngPath ?? findSystemTool("oxipng")
         if mode == "cmp-lossless" {
             let ext = ownWritableExt(input)
             let losslessExt = (ext == "jpg" || ext == "jpeg") ? "png" : ext
-            let (data, finalExt) = try encodeData(image, format: losslessExt, quality: 100, oxipngPath: oxipngPath)
+            let (data, finalExt) = try encodeData(image, format: losslessExt, quality: 100, oxipngPath: oxi)
             let outURL = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: "lossless", ext: finalExt)
             try data.write(to: outURL, options: .atomic)
             return .file(input: input, output: outURL, note: "Lossless optimized")
@@ -467,21 +518,36 @@ public enum ImageEngine {
         }
 
         let alpha = hasAlpha(image)
-        let targetExt = alpha ? "webp" : "jpg"
+        let hasCwebp = findSystemTool("cwebp") != nil
 
-        guard let budget else {
-            let (data, ext) = try encodeData(image, format: targetExt, quality: 80)
-            let outURL = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: "compressed", ext: ext)
-            if data.count >= inputSize && inputSize > 0 {
-                try FileManager.default.copyItem(at: input, to: outURL)
-                return .file(input: input, output: outURL, note: "Already compact")
+        if budget == nil {
+            var bestData: Data?
+            var bestExt = alpha ? "png" : "jpg"
+            let candidates: [(String, Int)] = alpha
+                ? (hasCwebp ? [("webp", 82), ("heic", 82), ("png", 100)] : [("heic", 82), ("png", 100)])
+                : [("jpg", 80), ("heic", 80)]
+            for (fmt, q) in candidates {
+                if let d = try? encodeData(image, format: fmt, quality: q, oxipngPath: oxi).data,
+                   bestData == nil || d.count < bestData!.count {
+                    bestData = d
+                    bestExt = fmt
+                }
             }
-            try data.write(to: outURL, options: .atomic)
+            let chosen = try bestData ?? encodeData(image, format: alpha ? "png" : "jpg", quality: 80, oxipngPath: oxi).data
+            let outURL = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: "compressed", ext: bestExt)
+            if chosen.count >= inputSize && inputSize > 0 {
+                let passthrough = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: "compressed", ext: ownWritableExt(input))
+                try FileManager.default.copyItem(at: input, to: passthrough)
+                return .file(input: input, output: passthrough, note: "Already compact")
+            }
+            try chosen.write(to: outURL, options: .atomic)
             return .file(input: input, output: outURL)
         }
 
-        // Binary search quality, then downscale if still over budget
+        let targetBudget = budget!
+        // Binary search quality across best codecs, then downscale if still over budget
         var bestData: Data?
+        var bestExt = alpha ? (hasCwebp ? "webp" : "heic") : "jpg"
         var currentImg = image
         for scaleAttempt in 0..<6 {
             if scaleAttempt > 0 {
@@ -490,30 +556,80 @@ public enum ImageEngine {
                 currentImg = resizeExact(currentImg, width: nw, height: nh)
             }
             if !alpha {
-                var lo = 15, hi = 92
-                while lo <= hi {
-                    let mid = (lo + hi) / 2
-                    let candidate = try encodeData(currentImg, format: "jpg", quality: mid).data
-                    if candidate.count <= budget {
-                        bestData = candidate
-                        lo = mid + 1
-                    } else {
-                        hi = mid - 1
+                for fmt in ["jpg", "heic"] {
+                    var lo = 15, hi = 92
+                    var found: Data?
+                    while lo <= hi {
+                        let mid = (lo + hi) / 2
+                        guard let candidate = try? encodeData(currentImg, format: fmt, quality: mid).data else { break }
+                        if candidate.count <= targetBudget {
+                            found = candidate
+                            lo = mid + 1
+                        } else {
+                            hi = mid - 1
+                        }
+                    }
+                    if let found {
+                        bestData = found
+                        bestExt = fmt
+                        break
                     }
                 }
                 if bestData != nil { break }
             } else {
-                let candidate = try encodeData(currentImg, format: "png", quality: 100, oxipngPath: oxipngPath).data
-                if candidate.count <= budget {
-                    bestData = candidate
+                let alphaFormats = hasCwebp ? ["webp", "heic"] : ["heic"]
+                for fmt in alphaFormats {
+                    var lo = 15, hi = 90
+                    var found: Data?
+                    while lo <= hi {
+                        let mid = (lo + hi) / 2
+                        guard let candidate = try? encodeData(currentImg, format: fmt, quality: mid).data else { break }
+                        if candidate.count <= targetBudget {
+                            found = candidate
+                            lo = mid + 1
+                        } else {
+                            hi = mid - 1
+                        }
+                    }
+                    if let found {
+                        bestData = found
+                        bestExt = fmt
+                        break
+                    }
+                }
+                if bestData != nil { break }
+                if let png = try? encodeData(currentImg, format: "png", quality: 100, oxipngPath: oxi).data,
+                   png.count <= targetBudget {
+                    bestData = png
+                    bestExt = "png"
+                    break
+                }
+                let qImg = posterizeRGBA(currentImg, levelsPerChannel: scaleAttempt >= 2 ? 12 : 24)
+                if let qPng = try? encodeData(qImg, format: "png", quality: 100, oxipngPath: oxi).data,
+                   qPng.count <= targetBudget {
+                    bestData = qPng
+                    bestExt = "png"
                     break
                 }
             }
         }
-        let finalData = try bestData ?? encodeData(currentImg, format: alpha ? "png" : "jpg", quality: 20).data
-        let finalExt = alpha ? "png" : "jpg"
+        let finalData: Data
+        if let bestData {
+            finalData = bestData
+        } else if alpha {
+            if let heic = try? encodeData(currentImg, format: "heic", quality: 20).data {
+                finalData = heic
+                bestExt = "heic"
+            } else {
+                finalData = try encodeData(posterizeRGBA(currentImg, levelsPerChannel: 10), format: "png", quality: 100, oxipngPath: oxi).data
+                bestExt = "png"
+            }
+        } else {
+            finalData = try encodeData(currentImg, format: "jpg", quality: 20).data
+            bestExt = "jpg"
+        }
         let suffix = mode.replacingOccurrences(of: "cmp-", with: "")
-        let outURL = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: suffix, ext: finalExt)
+        let outURL = OutputPath.uniqueFile(for: input, outDir: outDir, suffix: suffix, ext: bestExt)
         try finalData.write(to: outURL, options: .atomic)
         return .file(input: input, output: outURL)
     }

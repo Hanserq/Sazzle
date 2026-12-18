@@ -74,6 +74,8 @@ public final class OrbViewModel: ObservableObject {
     @Published public var panelPlacementSide: PanelPlacementSide = .trailing
     @Published public var workshopEditingRing: RingId = .photo
     @Published public var panelSizePreset: String = "M"
+    @Published public var isEditorFullscreen: Bool = false
+    @Published public var pendingPDFPaths: [String] = []
 
     @Published public var status: CoreStatus? = nil
     @Published public var passwordPrompt: PasswordPromptState? = nil
@@ -87,6 +89,7 @@ public final class OrbViewModel: ObservableObject {
     public var onWheelCancelled: (() -> Void)?
     public var onConversionFinished: ((Bool) -> Void)?
     public var orbMiniaturize: (() -> Void)?
+    public var orbToggleFullscreen: (() -> Void)?
 
     public static let navDwellInterval: TimeInterval = 0.20
 
@@ -561,6 +564,28 @@ public final class OrbViewModel: ObservableObject {
         onPanelLayoutUpdate?(sidePanel, panelSizePreset)
     }
 
+    public func openPDFs(paths: [String], toDownloads: Bool) {
+        let pdfs = paths.filter { PDFEngine.isPDF(URL(fileURLWithPath: $0)) }
+        guard let first = pdfs.first else {
+            setStatus(CoreStatus(title: "Edit PDF", hint: "Choose at least one PDF", tone: .error), clearAfter: 4)
+            return
+        }
+        if case .pdfEditor = sidePanel {
+            pendingPDFPaths.append(contentsOf: pdfs)
+        } else {
+            pendingPDFPaths = Array(pdfs.dropFirst())
+            sidePanel = .pdfEditor(path: first, toDownloads: toDownloads)
+        }
+        onPanelLayoutUpdate?(sidePanel, panelSizePreset)
+    }
+
+    public func consumePendingPDFPaths() -> [String] {
+        guard !pendingPDFPaths.isEmpty else { return [] }
+        let items = pendingPDFPaths
+        pendingPDFPaths.removeAll()
+        return items
+    }
+
     public func openPages(path: String) {
         sidePanel = .pages(path: path)
         onPanelLayoutUpdate?(sidePanel, panelSizePreset)
@@ -594,12 +619,7 @@ public final class OrbViewModel: ObservableObject {
             return
         }
         if target == WorkshopCatalog.pdfEditorId {
-            guard paths.count == 1, PDFEngine.isPDF(URL(fileURLWithPath: paths[0])) else {
-                setStatus(CoreStatus(title: "Edit PDF", hint: "Choose one PDF", tone: .error), clearAfter: 4)
-                return
-            }
-            sidePanel = .pdfEditor(path: paths[0], toDownloads: toDownloads)
-            onPanelLayoutUpdate?(sidePanel, panelSizePreset)
+            openPDFs(paths: paths, toDownloads: toDownloads)
             return
         }
         if target == WorkshopCatalog.pdfPagesId {

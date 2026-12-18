@@ -31,10 +31,53 @@ private enum PDFPaperTone: String, CaseIterable {
     case dark = "Night"
 }
 
+@MainActor
+private final class PDFTabState: ObservableObject {
+    let canvas = StudioPDFView(frame: .zero)
+    var didConfigureScale = false
+    var didInitialOCR = false
+
+    @Published var mode: PDFRibbonMode = .allTools
+    @Published var showAllToolsDrawer = true
+    @Published var showPagesStrip = true
+    @Published var rightTab: PDFRightTab? = nil
+    @Published var showCommandPalette = false
+    @Published var showFormBanner = true
+    @Published var highlightFields = false
+
+    @Published var readLayout: PDFReadLayout = .continuous
+    @Published var paperTone: PDFPaperTone = .normal
+
+    @Published var security = PDFStudio.SecurityOptions()
+    @Published var goToPage = ""
+    @Published var zoom = 1.0
+    @Published var matchCase = false
+    @Published var tool = PDFTool.select
+    @Published var query = ""
+    @Published var pageNumber = 1
+    @Published var color = Color(nsColor: .black)
+    @Published var fontSize = 15.0
+    @Published var thickness = 2.0
+    @Published var stampPreset: PDFStudio.StampPreset = .approved
+    @Published var customStampText = ""
+    @Published var signature: [[CGPoint]] = []
+    @Published var imported = false
+    @Published var image: CGImage?
+}
+
+@MainActor
 private struct PDFTabDocument: Identifiable {
     let id = UUID()
     let url: URL
+    let canonicalPath: String
     let studio: PDFStudio
+    let state = PDFTabState()
+
+    init(url: URL, studio: PDFStudio) {
+        self.url = url
+        self.canonicalPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        self.studio = studio
+    }
 }
 
 struct PDFStudioView: View {
@@ -44,7 +87,9 @@ struct PDFStudioView: View {
 
     @State private var tabs: [PDFTabDocument] = []
     @State private var activeTabId: UUID?
+    @State private var tabClosePrompt: PDFTabDocument?
     @State private var loadError: String?
+    @State private var isDropTargeted = false
     @AppStorage("Sazzle.PDFStudio.darkMode") private var darkMode = true
 
     private var activeTab: PDFTabDocument? {
@@ -61,22 +106,33 @@ struct PDFStudioView: View {
                     Divider().overlay(palette.hairline)
                     PDFWorkspace(
                         studio: tab.studio,
+                        state: tab.state,
                         toDownloads: toDownloads,
                         name: tab.url.lastPathComponent,
                         palette: palette,
                         darkMode: $darkMode,
                         openAnotherPDF: openAdditionalPDF,
-                        close: { vm.closeSidePanel() },
+                        close: {
+                            if tabs.count > 1 {
+                                closeTab(tab.id)
+                            } else {
+                                vm.closeSidePanel()
+                            }
+                        },
                         saved: { output in
                             vm.historyStore.record([output.path])
                             vm.onRefreshMenu?()
-                            vm.closeSidePanel()
+                            if tabs.count > 1 {
+                                closeTab(tab.id)
+                            } else {
+                                vm.closeSidePanel()
+                            }
                             vm.setStatus(
                                 CoreStatus(title: "Saved PDF", hint: output.lastPathComponent, tone: .ok, outputs: [output.path]),
                                 clearAfter: 6
                             )
                         }
-                    ).id(tab.id)
+                    )
                 }
             } else if let loadError {
                 VStack(spacing: 18) {
@@ -92,27 +148,68 @@ struct PDFStudioView: View {
         .background(palette.shellBg)
         .foregroundStyle(palette.textPrimary)
         .environment(\.colorScheme, darkMode ? .dark : .light)
-        .clipShape(RoundedRectangle(cornerRadius: 17))
-        .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(palette.hairline, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: vm.isEditorFullscreen ? 0 : 17))
+        .overlay(
+            RoundedRectangle(cornerRadius: vm.isEditorFullscreen ? 0 : 17)
+                .strokeBorder(isDropTargeted ? palette.blue : palette.hairline, lineWidth: isDropTargeted ? 2 : 1)
+        )
         .task {
             if tabs.isEmpty {
-                do {
-                    let url = URL(fileURLWithPath: path)
-                    let tab = PDFTabDocument(url: url, studio: try PDFStudio(source: url))
-                    tabs = [tab]
-                    activeTabId = tab.id
-                } catch {
-                    loadError = error.localizedDescription
+                let extra = vm.consumePendingPDFPaths()
+                openPaths([path] + extra, activateLast: !extra.isEmpty ? false : true)
+            }
+        }
+        .onChange(of: path) { _, newPath in
+            openPaths([newPath], activateLast: true)
+        }
+        .onChange(of: vm.pendingPDFPaths) { _, _ in
+            let extra = vm.consumePendingPDFPaths()
+            if !extra.isEmpty {
+                openPaths(extra, activateLast: true)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
+        .alert("PDF Studio", isPresented: Binding(get: { loadError != nil && !tabs.isEmpty }, set: { if !$0 { loadError = nil } })) {
+            Button("OK") { loadError = nil }
+        } message: {
+            Text(loadError ?? "")
+        }
+        .confirmationDialog("Discard unsaved changes in \(tabClosePrompt?.url.lastPathComponent ?? "PDF")?",
+                            isPresented: Binding(get: { tabClosePrompt != nil }, set: { if !$0 { tabClosePrompt = nil } }),
+                            titleVisibility: .visible) {
+            Button("Discard changes", role: .destructive) {
+                if let tab = tabClosePrompt {
+                    tabClosePrompt = nil
+                    if tabs.count > 1 { closeTab(tab.id) } else { vm.closeSidePanel() }
                 }
             }
+            Button("Keep editing", role: .cancel) { tabClosePrompt = nil }
         }
     }
 
     private var appTabBar: some View {
         HStack(spacing: 8) {
-            Button { vm.orbMiniaturize?() } label: {
-                Image(systemName: "minus.circle.fill").foregroundStyle(.yellow.opacity(0.85))
-            }.buttonStyle(.plain).help("Minimize PDF Studio")
+            HStack(spacing: 6) {
+                Button {
+                    NotificationCenter.default.post(name: .requestPDFClose, object: nil)
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Color.red.opacity(0.88))
+                }.buttonStyle(.plain).help("Close PDF Studio")
+
+                Button { vm.orbMiniaturize?() } label: {
+                    Image(systemName: "minus.circle.fill").foregroundStyle(Color.yellow.opacity(0.88))
+                }.buttonStyle(.plain).help("Minimize PDF Studio")
+
+                Button { vm.orbToggleFullscreen?() } label: {
+                    Image(systemName: vm.isEditorFullscreen ? "arrow.down.right.and.arrow.up.left.circle.fill" : "plus.circle.fill")
+                        .foregroundStyle(Color.green.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("f", modifiers: [.control, .command])
+                .help(vm.isEditorFullscreen ? "Exit Fullscreen (⌃⌘F)" : "Fullscreen PDF Studio (⌃⌘F)")
+            }
 
             HStack(spacing: 6) {
                 Text("PDF")
@@ -147,7 +244,11 @@ struct PDFStudioView: View {
                             }.buttonStyle(.plain)
                             if tabs.count > 1 {
                                 Button {
-                                    closeTab(tab.id)
+                                    if tab.studio.canUndo {
+                                        tabClosePrompt = tab
+                                    } else {
+                                        closeTab(tab.id)
+                                    }
                                 } label: {
                                     Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
                                         .foregroundStyle(palette.textMuted)
@@ -165,24 +266,37 @@ struct PDFStudioView: View {
                             .font(.system(size: 11, weight: .semibold))
                             .padding(.horizontal, 8).padding(.vertical, 5)
                             .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7))
-                    }.buttonStyle(.plain).help("Open another PDF tab")
+                    }.buttonStyle(.plain).help("Open additional PDF tabs (keep existing open)")
                 }
             }
-            .overlay(EditorDragRegion().allowsHitTesting(false))
 
             Spacer(minLength: 4)
-            Button {
-                darkMode.toggle()
-            } label: {
-                Image(systemName: darkMode ? "sun.max" : "moon")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .padding(6)
-                    .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7))
-            }.buttonStyle(.plain).help(darkMode ? "Switch to Light Craft theme" : "Switch to Dark Craft theme")
+            HStack(spacing: 6) {
+                Button {
+                    vm.orbToggleFullscreen?()
+                } label: {
+                    Image(systemName: vm.isEditorFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .padding(6)
+                        .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7))
+                }.buttonStyle(.plain).help(vm.isEditorFullscreen ? "Exit Fullscreen" : "Enter Fullscreen")
+
+                Button {
+                    darkMode.toggle()
+                } label: {
+                    Image(systemName: darkMode ? "sun.max" : "moon")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .padding(6)
+                        .background(palette.cardBg, in: RoundedRectangle(cornerRadius: 7))
+                }.buttonStyle(.plain).help(darkMode ? "Switch to Light Craft theme" : "Switch to Dark Craft theme")
+            }
         }
         .padding(.horizontal, 14)
         .frame(height: 38)
-        .background(palette.sunkenBg)
+        .background(
+            palette.sunkenBg
+                .overlay(EditorDragRegion(onDoubleClick: { vm.orbToggleFullscreen?() }))
+        )
     }
 
     private func closeTab(_ id: UUID) {
@@ -190,24 +304,56 @@ struct PDFStudioView: View {
         if activeTabId == id { activeTabId = tabs.first?.id }
     }
 
+    private func openPaths(_ paths: [String], activateLast: Bool) {
+        var addedLast: UUID?
+        for p in paths {
+            let url = URL(fileURLWithPath: p)
+            let canonical = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if let existing = tabs.first(where: { $0.canonicalPath == canonical }) {
+                if activateLast { addedLast = existing.id }
+                continue
+            }
+            guard PDFEngine.isPDF(url) else { continue }
+            do {
+                let tab = PDFTabDocument(url: url, studio: try PDFStudio(source: url))
+                tabs.append(tab)
+                addedLast = tab.id
+            } catch {
+                loadError = error.localizedDescription
+            }
+        }
+        if let target = addedLast {
+            activeTabId = target
+        } else if activeTabId == nil {
+            activeTabId = tabs.first?.id
+        }
+    }
+
     private func openAdditionalPDF() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf]
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls {
-            if let existing = tabs.first(where: { $0.url == url }) {
-                activeTabId = existing.id
-                continue
-            }
-            do {
-                let tab = PDFTabDocument(url: url, studio: try PDFStudio(source: url))
-                tabs.append(tab)
-                activeTabId = tab.id
-            } catch {
-                loadError = error.localizedDescription
+        openPaths(panel.urls.map(\.path), activateLast: true)
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL? = if let data = item as? Data {
+                    URL(dataRepresentation: data, relativeTo: nil)
+                } else {
+                    item as? URL
+                }
+                guard let url, PDFEngine.isPDF(url) else { return }
+                Task { @MainActor in
+                    openPaths([url.path], activateLast: true)
+                }
             }
         }
+        return accepted
     }
 }
 
@@ -279,6 +425,7 @@ private enum PDFTool: String, CaseIterable {
 
 private struct PDFWorkspace: View {
     @ObservedObject var studio: PDFStudio
+    @ObservedObject var state: PDFTabState
     let toDownloads: Bool
     let name: String
     let palette: PDFStudioPalette
@@ -286,17 +433,6 @@ private struct PDFWorkspace: View {
     let openAnotherPDF: () -> Void
     let close: () -> Void
     let saved: (URL) -> Void
-
-    @State private var mode: PDFRibbonMode = .allTools
-    @State private var showAllToolsDrawer = true
-    @State private var showPagesStrip = true
-    @State private var rightTab: PDFRightTab? = nil
-    @State private var showCommandPalette = false
-    @State private var showFormBanner = true
-    @State private var highlightFields = false
-
-    @State private var readLayout: PDFReadLayout = .continuous
-    @State private var paperTone: PDFPaperTone = .normal
 
     @State private var saveSheet = false
     @State private var protectSheet = false
@@ -306,29 +442,37 @@ private struct PDFWorkspace: View {
     @State private var extracting = false
     @State private var capturing = false
     @State private var discard = false
-
-    @State private var security = PDFStudio.SecurityOptions()
     @State private var savedSignatures: [PDFStudio.SignaturePreset] = PDFStudio.loadSavedSignatures()
-
-    @State private var goToPage = ""
-    @State private var zoom = 1.0
-    @State private var matchCase = false
     @FocusState private var focusFind: Bool
-    @StateObject private var canvas = StudioPDFView(frame: .zero)
-    @State private var tool = PDFTool.select
-    @State private var query = ""
-    @State private var pageNumber = 1
-    @State private var color = Color(nsColor: .black)
-    @State private var fontSize = 15.0
-    @State private var thickness = 2.0
-    @State private var stampPreset: PDFStudio.StampPreset = .approved
-    @State private var customStampText = ""
-    @State private var signature: [[CGPoint]] = []
-    @State private var imported = false
-    @State private var image: CGImage?
     @State private var ocrTask: Task<Void, Never>?
     @State private var ocrStatus = ""
     @State private var error: String?
+
+    private var canvas: StudioPDFView { state.canvas }
+    private var mode: PDFRibbonMode { get { state.mode } nonmutating set { state.mode = newValue } }
+    private var showAllToolsDrawer: Bool { get { state.showAllToolsDrawer } nonmutating set { state.showAllToolsDrawer = newValue } }
+    private var showPagesStrip: Bool { get { state.showPagesStrip } nonmutating set { state.showPagesStrip = newValue } }
+    private var rightTab: PDFRightTab? { get { state.rightTab } nonmutating set { state.rightTab = newValue } }
+    private var showCommandPalette: Bool { get { state.showCommandPalette } nonmutating set { state.showCommandPalette = newValue } }
+    private var showFormBanner: Bool { get { state.showFormBanner } nonmutating set { state.showFormBanner = newValue } }
+    private var highlightFields: Bool { get { state.highlightFields } nonmutating set { state.highlightFields = newValue } }
+    private var readLayout: PDFReadLayout { get { state.readLayout } nonmutating set { state.readLayout = newValue } }
+    private var paperTone: PDFPaperTone { get { state.paperTone } nonmutating set { state.paperTone = newValue } }
+    private var security: PDFStudio.SecurityOptions { get { state.security } nonmutating set { state.security = newValue } }
+    private var goToPage: String { get { state.goToPage } nonmutating set { state.goToPage = newValue } }
+    private var zoom: Double { get { state.zoom } nonmutating set { state.zoom = newValue } }
+    private var matchCase: Bool { get { state.matchCase } nonmutating set { state.matchCase = newValue } }
+    private var tool: PDFTool { get { state.tool } nonmutating set { state.tool = newValue } }
+    private var query: String { get { state.query } nonmutating set { state.query = newValue } }
+    private var pageNumber: Int { get { state.pageNumber } nonmutating set { state.pageNumber = newValue } }
+    private var color: Color { get { state.color } nonmutating set { state.color = newValue } }
+    private var fontSize: Double { get { state.fontSize } nonmutating set { state.fontSize = newValue } }
+    private var thickness: Double { get { state.thickness } nonmutating set { state.thickness = newValue } }
+    private var stampPreset: PDFStudio.StampPreset { get { state.stampPreset } nonmutating set { state.stampPreset = newValue } }
+    private var customStampText: String { get { state.customStampText } nonmutating set { state.customStampText = newValue } }
+    private var signature: [[CGPoint]] { get { state.signature } nonmutating set { state.signature = newValue } }
+    private var imported: Bool { get { state.imported } nonmutating set { state.imported = newValue } }
+    private var image: CGImage? { get { state.image } nonmutating set { state.image = newValue } }
 
     private var doc: PDFDocument { studio.document }
 
@@ -364,6 +508,7 @@ private struct PDFWorkspace: View {
                     }
                     if showPagesStrip {
                         PageStrip(canvas: canvas, bgColor: darkMode ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.94, alpha: 1))
+                            .id(ObjectIdentifier(canvas))
                             .frame(width: 118)
                         Divider().overlay(palette.hairline)
                     }
@@ -386,6 +531,7 @@ private struct PDFWorkspace: View {
                             busy: ocrTask != nil,
                             message: { error = $0 }
                         )
+                        .id(ObjectIdentifier(canvas))
                         .colorInvert(active: paperTone == .dark)
                         .overlay {
                             if paperTone == .sepia {
@@ -442,15 +588,18 @@ private struct PDFWorkspace: View {
                     }.padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
             } else if showCommandPalette {
-                PDFCommandPalette(items: commandPaletteItems, palette: palette, isPresented: $showCommandPalette)
+                PDFCommandPalette(items: commandPaletteItems, palette: palette, isPresented: $state.showCommandPalette)
             }
         }
         .onAppear {
-            if let firstSig = savedSignatures.first {
+            if state.signature.isEmpty, let firstSig = savedSignatures.first {
                 signature = firstSig.strokes
                 imported = firstSig.imported
             }
-            if doc.allowsDocumentChanges { recognize(all: true, automatic: true) }
+            if !state.didInitialOCR {
+                state.didInitialOCR = true
+                if doc.allowsDocumentChanges { recognize(all: true, automatic: true) }
+            }
         }
         .onDisappear { ocrTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: .PDFViewScaleChanged, object: canvas)) { _ in
@@ -467,7 +616,7 @@ private struct PDFWorkspace: View {
         }
         .onChange(of: tool) { _, _ in canvas.finishText() }
         .sheet(isPresented: $extracting) { PDFExtractSheet(studio: studio, first: pageNumber, last: pageNumber) }
-        .sheet(isPresented: $protectSheet) { PDFProtectSheet(security: $security) {} }
+        .sheet(isPresented: $protectSheet) { PDFProtectSheet(security: $state.security) {} }
         .sheet(isPresented: $headerFooterSheet) {
             PDFHeaderFooterSheet(pageCount: doc.pageCount) { l, c, r, bp, st, hdr in
                 studio.applyHeaderFooter(left: l, center: c, right: r, batesPrefix: bp, startNumber: st, isHeader: hdr)
@@ -480,7 +629,7 @@ private struct PDFWorkspace: View {
             }
         }
         .sheet(isPresented: $saveSheet) {
-            PDFSaveSheet(studio: studio, toDownloads: toDownloads, security: $security) { url in
+            PDFSaveSheet(studio: studio, toDownloads: toDownloads, security: $state.security) { url in
                 saveSheet = false
                 saved(url)
             }
@@ -570,7 +719,7 @@ private struct PDFWorkspace: View {
 
             HStack(spacing: 5) {
                 Button { focusFind = true } label: { Image(systemName: "magnifyingglass") }.keyboardShortcut("f")
-                TextField("Find", text: $query).focused($focusFind).frame(width: 92).textFieldStyle(.plain)
+                TextField("Find", text: $state.query).focused($focusFind).frame(width: 92).textFieldStyle(.plain)
                     .onSubmit { find() }
                 Button("Aa") { matchCase.toggle() }.foregroundStyle(matchCase ? palette.blue : palette.textMuted)
                 Button { find(backward: true) } label: { Image(systemName: "chevron.up") }
@@ -606,10 +755,10 @@ private struct PDFWorkspace: View {
     private var contextualActionBar: some View {
         HStack(spacing: 10) {
             if mode == .read {
-                Picker("Layout", selection: $readLayout) {
+                Picker("Layout", selection: $state.readLayout) {
                     ForEach(PDFReadLayout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).frame(width: 240)
-                Picker("Tone", selection: $paperTone) {
+                Picker("Tone", selection: $state.paperTone) {
                     ForEach(PDFPaperTone.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented).frame(width: 190)
             } else if tool == .redact {
@@ -637,12 +786,12 @@ private struct PDFWorkspace: View {
                     if let page = canvas.currentPage { studio.resetCrop(page); refresh() }
                 }
             } else if tool == .stamp {
-                Picker("Stamp", selection: $stampPreset) {
+                Picker("Stamp", selection: $state.stampPreset) {
                     ForEach(PDFStudio.StampPreset.allCases) { s in Text(s.rawValue).tag(s) }
                 }.frame(width: 140)
-                TextField("Custom stamp…", text: $customStampText).textFieldStyle(.roundedBorder).frame(width: 130)
+                TextField("Custom stamp…", text: $state.customStampText).textFieldStyle(.roundedBorder).frame(width: 130)
             } else if tool == .text {
-                Picker("Size", selection: $fontSize) {
+                Picker("Size", selection: $state.fontSize) {
                     ForEach([9, 12, 14, 15, 16, 18, 24, 32, 48], id: \.self) { Text("\($0) pt").tag(Double($0)) }
                 }.labelsHidden().fixedSize()
             } else if tool == .select || tool.markupKind != nil {
@@ -675,7 +824,7 @@ private struct PDFWorkspace: View {
             } else if tool == .image {
                 Button("Choose Image…") { chooseImage() }
             } else if [.pen, .box, .oval, .line, .arrow].contains(tool) {
-                Picker("Stroke", selection: $thickness) {
+                Picker("Stroke", selection: $state.thickness) {
                     ForEach([1, 2, 3, 5, 8], id: \.self) { Text("\($0) pt").tag(Double($0)) }
                 }.fixedSize()
             }
@@ -890,7 +1039,7 @@ private struct PDFWorkspace: View {
             Button { canvas.goToPreviousPage(nil) } label: { Image(systemName: "chevron.left") }.disabled(pageNumber <= 1)
             HStack(spacing: 6) {
                 Text("Page")
-                TextField("\(pageNumber)", text: $goToPage)
+                TextField("\(pageNumber)", text: $state.goToPage)
                     .frame(width: 40).multilineTextAlignment(.center).textFieldStyle(.roundedBorder)
                     .onSubmit {
                         if let n = Int(goToPage) { refresh(goTo: n) }
@@ -1082,6 +1231,7 @@ private struct PageStrip: NSViewRepresentable {
         return strip
     }
     func updateNSView(_ strip: PDFThumbnailView, context: Context) {
+        if strip.pdfView !== canvas { strip.pdfView = canvas }
         strip.backgroundColor = bgColor
     }
 }
@@ -1105,16 +1255,27 @@ private struct PDFSurface: NSViewRepresentable {
     let message: (String) -> Void
 
     func makeNSView(context: Context) -> StudioPDFView {
-        canvas.displayMode = .singlePageContinuous
-        canvas.displayBox = .cropBox
-        canvas.backgroundColor = bgColor
-        canvas.document = studio.document
-        canvas.autoScales = true
+        if canvas.document !== studio.document {
+            canvas.displayMode = .singlePageContinuous
+            canvas.displayBox = .cropBox
+            canvas.backgroundColor = bgColor
+            canvas.minScaleFactor = 0.25
+            canvas.maxScaleFactor = 6.0
+            canvas.document = studio.document
+            canvas.autoScales = true
+        }
         return canvas
     }
     func updateNSView(_ view: StudioPDFView, context: Context) {
         view.input = self
         view.backgroundColor = bgColor
+        view.minScaleFactor = 0.25
+        view.maxScaleFactor = 6.0
+        if view.document !== studio.document {
+            view.displayBox = .cropBox
+            view.document = studio.document
+            view.autoScales = true
+        }
         let targetMode: PDFDisplayMode = switch readLayout {
         case .continuous: .singlePageContinuous
         case .single: .singlePage
@@ -1129,12 +1290,12 @@ private struct PDFSurface: NSViewRepresentable {
     static func dismantleNSView(_ view: StudioPDFView, coordinator: ()) {
         view.finishText(cancel: true)
         view.input = nil
-        view.document = nil
     }
 }
 
 private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegate, NSTextViewDelegate {
     private var clickMonitor: Any?
+    private var pinchMonitor: Any?
     private var clickStart: CGPoint?
     private var field: NSTextField?
     private var commitText: ((String) -> Void)?
@@ -1154,7 +1315,18 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
+        if let pinchMonitor { NSEvent.removeMonitor(pinchMonitor); self.pinchMonitor = nil }
         guard window != nil else { return }
+        pinchMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
+            guard let self, let window = self.window, event.window === window,
+                  !self.isHiddenOrHasHiddenAncestor else { return event }
+            let localPt = self.convert(event.locationInWindow, from: nil)
+            guard self.visibleRect.contains(localPt) else { return event }
+            if event.magnification != 0 {
+                self.applyPinch(magnification: event.magnification, locationInWindow: event.locationInWindow)
+            }
+            return nil
+        }
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) { [weak self] event in
             guard let self, let window = self.window, event.window === window else { return event }
             if self.input?.busy == true { return event }
@@ -1409,8 +1581,42 @@ private final class StudioPDFView: PDFView, ObservableObject, NSTextFieldDelegat
     }
 
     override func magnify(with event: NSEvent) {
+        applyPinch(magnification: event.magnification, locationInWindow: event.locationInWindow)
+    }
+
+    private func applyPinch(magnification: CGFloat, locationInWindow: CGPoint) {
+        guard magnification != 0, input?.busy != true else { return }
+        let localPt = convert(locationInWindow, from: nil)
+        let targetPage = page(for: localPt, nearest: true)
+        let anchorPagePt = targetPage.map { convert(localPt, to: $0) }
+
         autoScales = false
-        scaleFactor = min(maxScaleFactor, max(minScaleFactor, scaleFactor * (1 + event.magnification)))
+        let low = max(0.20, minScaleFactor)
+        let high = max(6.0, maxScaleFactor)
+        let next = min(high, max(low, scaleFactor * exp(magnification)))
+        guard abs(next - scaleFactor) > 0.0005 else { return }
+        scaleFactor = next
+
+        if let targetPage, let anchorPagePt,
+           let scroll = documentView?.enclosingScrollView,
+           let docView = scroll.documentView {
+            layoutDocumentView()
+            let clip = scroll.contentView
+            let cursorInDoc = docView.convert(localPt, from: self)
+            let anchorInSelf = convert(anchorPagePt, from: targetPage)
+            let anchorInDoc = docView.convert(anchorInSelf, from: self)
+            var origin = clip.bounds.origin
+            origin.x += anchorInDoc.x - cursorInDoc.x
+            origin.y += anchorInDoc.y - cursorInDoc.y
+            let docRect = docView.frame
+            let maxX = max(docRect.minX, docRect.maxX - clip.bounds.width)
+            let maxY = max(docRect.minY, docRect.maxY - clip.bounds.height)
+            origin.x = min(maxX, max(docRect.minX, origin.x))
+            origin.y = min(maxY, max(docRect.minY, origin.y))
+            clip.scroll(to: origin)
+            scroll.reflectScrolledClipView(clip)
+        }
+        NotificationCenter.default.post(name: .PDFViewScaleChanged, object: self)
     }
 
     var input: PDFSurface? {
