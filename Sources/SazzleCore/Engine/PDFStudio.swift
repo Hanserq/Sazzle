@@ -1,5 +1,6 @@
 import AppKit
 import PDFKit
+import Vision
 
 /// Edits are applied to the in-memory PDF. Only Save Copy writes to disk.
 @MainActor
@@ -151,82 +152,62 @@ public final class PDFStudio: ObservableObject {
         return mark
     }
 
-    /// Rebuild only the page whose embedded text changed. A clipping mask alone
-    /// would leave the previous word in PDFKit's search results.
-    public func replaceWord(on page: PDFPage, selection: PDFSelection, with text: String) throws {
-        guard document.allowsDocumentChanges, let ref = page.pageRef,
-              let string = page.string, selection.pages.first === page else { throw CocoaError(.fileWriteNoPermission) }
-        let range = selection.range(at: 0, on: page)
-        let sheet = page.bounds(for: .mediaBox)
-        let box = selection.bounds(for: page)
-        let scale = min(4, 4608 / max(sheet.width, sheet.height, 1))
-        guard range.location != NSNotFound, !box.isEmpty, !sheet.isEmpty,
-              let bitmap = CGContext(data: nil, width: Int(ceil(sheet.width * scale)),
-                  height: Int(ceil(sheet.height * scale)), bitsPerComponent: 8, bytesPerRow: 0,
-                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-        else { throw CocoaError(.fileWriteUnknown) }
-        bitmap.scaleBy(x: scale, y: scale)
-        bitmap.translateBy(x: -sheet.minX, y: -sheet.minY)
-        bitmap.setFillColor(NSColor.white.cgColor)
-        bitmap.fill(sheet)
-        bitmap.drawPDFPage(ref)
-        bitmap.setFillColor(NSColor.white.cgColor)
-        bitmap.fill(box)
-        let data = NSMutableData()
-        var media = sheet
-        guard let image = bitmap.makeImage(), let consumer = CGDataConsumer(data: data),
-              let context = CGContext(consumer: consumer, mediaBox: &media, nil)
-        else { throw CocoaError(.fileWriteUnknown) }
-        context.beginPDFPage(nil)
-        context.draw(image, in: sheet)
+    public func paragraph(on page: PDFPage, at point: CGPoint) throws -> PDFParagraph? {
+        guard document.allowsDocumentChanges, document.index(for: page) < document.pageCount else { return nil }
+        return try PDFParagraph.at(point, on: page)
+    }
 
-        // Keep unchanged text selectable at its old coordinates. Set the
-        // replacement in the original word's space, without moving adjacent text.
-        let original = selection.attributedString
-        func draw(_ word: String, in rect: CGRect, visible: Bool) {
-            guard !word.isEmpty, !rect.isEmpty else { return }
-            let font = visible && (original?.length ?? 0) > 0 ? original?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil
-            let color = visible && (original?.length ?? 0) > 0 ? original?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor : nil
-            let line = CTLineCreateWithAttributedString(NSAttributedString(string: word, attributes: [
-                .font: font ?? NSFont.systemFont(ofSize: rect.height * 0.85), .foregroundColor: color ?? NSColor.black
-            ]))
-            var ascent: CGFloat = 0, descent: CGFloat = 0
-            let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
-            guard width > 0 else { return }
-            let heightScale = rect.height / max(1, ascent + descent)
-            context.saveGState()
-            context.setTextDrawingMode(visible ? .fill : .invisible)
-            context.textMatrix = .identity
-            context.translateBy(x: rect.minX, y: rect.minY + descent * heightScale)
-            context.scaleBy(x: min(visible ? heightScale : .greatestFiniteMagnitude, rect.width / width), y: heightScale)
-            context.textPosition = .zero
-            CTLineDraw(line, context)
-            context.restoreGState()
-        }
-        let raw = string as NSString
-        let tokens = try NSRegularExpression(pattern: #"\S+"#)
-        var inserted = false
-        for match in tokens.matches(in: string, range: NSRange(location: 0, length: raw.length)) {
-            let token = match.range
-            if NSIntersectionRange(token, range).length == 0 {
-                if let bounds = page.selection(for: token)?.bounds(for: page) {
-                    draw(raw.substring(with: token), in: bounds, visible: false)
-                }
-            } else {
-                if token.location < range.location {
-                    let prefix = NSRange(location: token.location, length: range.location - token.location)
-                    if let bounds = page.selection(for: prefix)?.bounds(for: page) { draw(raw.substring(with: prefix), in: bounds, visible: false) }
-                }
-                if !inserted { draw(text, in: box, visible: true); inserted = true }
-                if NSMaxRange(token) > NSMaxRange(range) {
-                    let suffix = NSRange(location: NSMaxRange(range), length: NSMaxRange(token) - NSMaxRange(range))
-                    if let bounds = page.selection(for: suffix)?.bounds(for: page) { draw(raw.substring(with: suffix), in: bounds, visible: false) }
-                }
+    public func replace(_ paragraph: PDFParagraph, with text: NSAttributedString) throws {
+        guard document.allowsDocumentChanges else { throw CocoaError(.fileWriteNoPermission) }
+        if text.string == paragraph.text.string { return }
+        try swapPage(paragraph.source, with: paragraph.render(text))
+    }
+
+    /// Work one scan at a time. Only the Vision input is a bitmap. The original
+    /// page remains the background of the searchable vector PDF.
+    public func recognizePage(_ page: PDFPage) async throws -> Int {
+        guard document.allowsDocumentChanges else { throw CocoaError(.fileWriteNoPermission) }
+        guard (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let source = page.pageRef else { return 0 }
+        let sheet = page.bounds(for: .mediaBox)
+        let rotation = page.rotation
+        let result = try await Task.detached(priority: .userInitiated) { () -> (Data, Int)? in
+            let rotated = rotation % 180 != 0
+            let width = rotated ? sheet.height : sheet.width, height = rotated ? sheet.width : sheet.height
+            let scale = min(3.5, 3600 / max(width, height, 1))
+            let target = CGRect(x: 0, y: 0, width: ceil(width * scale), height: ceil(height * scale))
+            guard !target.isEmpty, let bitmap = CGContext(data: nil, width: Int(target.width), height: Int(target.height),
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw CocoaError(.fileReadCorruptFile) }
+            let transform = source.getDrawingTransform(.mediaBox, rect: target,
+                rotate: Int32(rotation) - source.rotationAngle, preserveAspectRatio: false)
+            bitmap.setFillColor(NSColor.white.cgColor)
+            bitmap.fill(target)
+            bitmap.concatenate(transform)
+            bitmap.drawPDFPage(source)
+            guard let image = bitmap.makeImage() else { throw CocoaError(.fileReadCorruptFile) }
+            let lines = try PDFEngine.recognizeLines(in: image).compactMap { observation -> (String, CGRect)? in
+                guard let text = observation.topCandidates(1).first?.string, !text.isEmpty else { return nil }
+                return (text, VNImageRectForNormalizedRect(observation.boundingBox, image.width, image.height))
             }
-        }
-        context.endPDFPage()
-        context.closePDF()
-        guard inserted, let updated = PDFDocument(data: data as Data)?.page(at: 0) else { throw CocoaError(.fileWriteUnknown) }
+            guard !lines.isEmpty else { return nil }
+            let data = try PDFVectorPage.write(sheet) { context in
+                context.drawPDFPage(source)
+                context.concatenate(transform.inverted())
+                context.setTextDrawingMode(.invisible)
+                for (text, box) in lines { PDFEngine.drawInvisibleOCRString(text, in: box, context: context) }
+            }
+            return (data, lines.count)
+        }.value
+        try Task.checkCancellation()
+        guard let (data, count) = result else { return 0 }
+        let updated = try PDFVectorPage.page(data)
+        guard updated.numberOfCharacters > 0 else { throw CocoaError(.fileWriteUnknown) }
+        try swapPage(page, with: updated)
+        return count
+    }
+
+    private func swapPage(_ page: PDFPage, with updated: PDFPage) throws {
         updated.rotation = page.rotation
         updated.setBounds(page.bounds(for: .cropBox), for: .cropBox)
         let doc = document
