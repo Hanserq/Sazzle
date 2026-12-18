@@ -1,16 +1,20 @@
 import AppKit
 import PDFKit
 import Vision
+import CryptoKit
 
-/// Edits are applied to the in-memory PDF. Only Save Copy writes to disk.
+/// Changes stay in memory until the user selects a destination.
 @MainActor
 public final class PDFStudio: ObservableObject {
     public let document: PDFDocument
-    private let source: URL
+    let source: URL
+    private var openedDigest: SHA256.Digest
+    public private(set) var originalSize: Int
     private struct Change {
         let apply: () -> Void
         let revert: () -> Void
     }
+    private let edits = NSMapTable<PDFPage, PDFParagraph.Edits>(keyOptions: .weakMemory, valueOptions: .strongMemory)
     private var history: [Change] = []
     @Published private var cursor = 0
     public var canUndo: Bool { cursor > 0 }
@@ -18,6 +22,9 @@ public final class PDFStudio: ObservableObject {
 
     public init(source: URL) throws {
         self.source = source
+        let input = try Data(contentsOf: source, options: .mappedIfSafe)
+        openedDigest = SHA256.hash(data: input)
+        originalSize = input.count
         document = try PDFEngine.openDocument(at: source)
         guard document.pageCount > 0 else { throw CocoaError(.fileReadCorruptFile) }
     }
@@ -45,6 +52,33 @@ public final class PDFStudio: ObservableObject {
         guard !marks.isEmpty, document.allowsCommenting else { return }
         commit({ marks.forEach { $0.0.addAnnotation($0.1) } },
                undo: { marks.forEach { $0.0.removeAnnotation($0.1) } })
+    }
+
+    public func markup(_ selection: PDFSelection, kind: PDFAnnotationSubtype, color: NSColor) {
+        let ink = kind == .highlight && color == .black ? NSColor.systemYellow : color
+        var marks: [(PDFPage, PDFAnnotation)] = []
+        for line in selection.selectionsByLine() {
+            for page in line.pages {
+                let rect = line.bounds(for: page)
+                guard !rect.isEmpty else { continue }
+                let mark = PDFAnnotation(bounds: rect, forType: kind, withProperties: nil)
+                mark.color = kind == .highlight ? ink.withAlphaComponent(0.45) : ink
+                marks.append((page, mark))
+            }
+        }
+        add(marks)
+    }
+
+    func recolor(_ mark: PDFAnnotation, using color: NSColor) {
+        guard document.allowsCommenting else { return }
+        if mark.type == "FreeText" {
+            let old = mark.fontColor
+            commit({ mark.fontColor = color }, undo: { mark.fontColor = old })
+            return
+        }
+        let old = mark.color
+        let next = mark.type == "Highlight" ? color.withAlphaComponent(0.45) : color
+        commit({ mark.color = next }, undo: { mark.color = old })
     }
 
     func remove(_ mark: PDFAnnotation, from page: PDFPage) {
@@ -197,8 +231,9 @@ public final class PDFStudio: ObservableObject {
 
     public func replace(_ paragraph: PDFParagraph, with text: NSAttributedString) throws {
         guard document.allowsDocumentChanges else { throw CocoaError(.fileWriteNoPermission) }
-        if text.string == paragraph.text.string { return }
-        let (pages, placements) = try paragraph.render(text)
+        if text.isEqual(to: paragraph.text) { return }
+        let (pages, placements, layer) = try paragraph.render(text, previousEdits: edits.object(forKey: paragraph.source))
+        if let layer { edits.setObject(layer, forKey: pages[0]) }
         let doc = document
         let source = paragraph.source
         let index = doc.index(for: source)
@@ -293,13 +328,79 @@ public final class PDFStudio: ObservableObject {
         commit({ swap(page, updated) }, undo: { swap(updated, page) })
     }
 
+    func placeImage(_ image: CGImage, on page: PDFPage, in rect: CGRect) throws {
+        guard document.allowsDocumentChanges, let original = page.pageRef, page.rotation == 0 else {
+            throw PDFVectorPage.failure("Choose an upright, editable page for the image.")
+        }
+        let factor = min(rect.width / CGFloat(image.width), rect.height / CGFloat(image.height))
+        let size = CGSize(width: CGFloat(image.width) * factor, height: CGFloat(image.height) * factor)
+        let data = try PDFVectorPage.write(page.bounds(for: .mediaBox)) { context in
+            context.drawPDFPage(original)
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2,
+                                            width: size.width, height: size.height))
+        }
+        try swapPage(page, with: PDFVectorPage.page(data))
+    }
+
+    public func extract(_ range: ClosedRange<Int>) throws -> Data {
+        guard document.allowsCopying, range.lowerBound >= 1, range.upperBound <= document.pageCount else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let result = PDFDocument()
+        for number in range {
+            guard let page = document.page(at: number - 1)?.copy() as? PDFPage else { throw CocoaError(.fileReadUnknown) }
+            result.insert(page, at: result.pageCount)
+        }
+        guard let data = result.dataRepresentation(), PDFDocument(data: data)?.pageCount == range.count else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return data
+    }
+
+    public func exportData(optimizeImages: Bool = false) throws -> Data {
+        guard let standard = document.dataRepresentation(), let reopened = PDFDocument(data: standard),
+              reopened.pageCount == document.pageCount else { throw CocoaError(.fileWriteUnknown) }
+        var result = standard
+        if optimizeImages,
+           let optimized = document.dataRepresentation(options: [PDFDocumentWriteOption.optimizeImagesForScreenOption: true, PDFDocumentWriteOption.saveImagesAsJPEGOption: true]),
+           optimized.count < result.count, let check = PDFDocument(data: optimized),
+           check.pageCount == reopened.pageCount, check.string == reopened.string,
+           (0..<check.pageCount).allSatisfy({ check.page(at: $0)?.annotations.count == reopened.page(at: $0)?.annotations.count }) {
+            result = optimized
+        }
+        if let compact = PDFCompact.repack(result), let check = PDFDocument(data: compact),
+           check.pageCount == reopened.pageCount, check.string == reopened.string {
+            result = compact
+        }
+        return result
+    }
+
+    public func saveOriginal(_ data: Data) throws {
+        guard let saved = PDFDocument(data: data), saved.pageCount == document.pageCount else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var coordinationError: NSError?
+        var writeError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: source, options: .forReplacing, error: &coordinationError) { url in
+            do {
+                let current = try Data(contentsOf: url, options: .mappedIfSafe)
+                guard SHA256.hash(data: current) == openedDigest else {
+                    throw PDFVectorPage.failure("The original changed since you opened it. Save as a new file to keep both versions.")
+                }
+                try data.write(to: url, options: .atomic)
+                openedDigest = SHA256.hash(data: data)
+                originalSize = data.count
+            } catch { writeError = error }
+        }
+        if let coordinationError { throw coordinationError }
+        if let writeError { throw writeError }
+    }
+
     public func saveCopy(toDownloads: Bool) throws -> URL {
         let folder = toDownloads ? AppPaths.downloadsDir : nil
         let output = OutputPath.uniqueFile(for: source, outDir: folder, suffix: "edited", ext: "pdf")
-        guard let data = document.dataRepresentation(), PDFDocument(data: data)?.pageCount == document.pageCount else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        try data.write(to: output, options: .withoutOverwriting)
+        try exportData().write(to: output, options: .withoutOverwriting)
         return output
     }
 }

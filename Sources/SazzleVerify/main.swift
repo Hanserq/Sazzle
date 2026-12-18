@@ -262,6 +262,79 @@ struct SazzleVerifyRunner {
                 try check(hits.count == 1 && hits[0].bounds(for: saved.page(at: 0)!).midY < 220, "university moves down once")
             }
         }
+        await runTest("PDF Studio index, table cells, repeated edits and markup") {
+            try await MainActor.run {
+                let url = dir.appendingPathComponent("table.pdf")
+                var box = CGRect(x: 0, y: 0, width: 430, height: 400)
+                let context = CGContext(url as CFURL, mediaBox: &box, nil)!
+                context.beginPDFPage(nil)
+                func label(_ text: String, _ x: CGFloat, _ y: CGFloat, bold: Bool = false) {
+                    context.textPosition = CGPoint(x: x, y: y)
+                    let font = NSFont(name: bold ? "Helvetica-Bold" : "Helvetica", size: bold ? 15 : 8)!
+                    CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font])), context)
+                }
+                label("INDEX", 24, 353, bold: true)
+                for x: CGFloat in [20, 54, 300, 370, 405] {
+                    context.move(to: CGPoint(x: x, y: 86))
+                    context.addLine(to: CGPoint(x: x, y: 306))
+                    context.strokePath()
+                }
+                for i in 0...10 {
+                    let y = CGFloat(306 - i * 22)
+                    context.move(to: CGPoint(x: 20, y: y))
+                    context.addLine(to: CGPoint(x: 405, y: y))
+                    context.strokePath()
+                    if i == 10 { break }
+                    label(String(i + 1), 24, y - 14)
+                    label("Network Topologies", 58, y - 14)
+                    label("02/09/2026", 304, y - 14)
+                }
+                context.endPDFPage()
+                context.closePDF()
+                let studio = try PDFStudio(source: url)
+                let doc = studio.document
+                for (x, y, old, new) in [(32, 359, "INDEX", "CONTENTS"), (65, 295, "Network Topologies", "Local Area Networks"),
+                                          (307, 295, "02/09/2026", "15/09/2026"), (26, 295, "1", "15")] {
+                    guard let page = doc.page(at: 0), let block = try studio.paragraph(on: page, at: CGPoint(x: x, y: y)) else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    try check(block.text.string == old, "only selected cell is edited: \(block.text.string)")
+                    try studio.replace(block, with: NSAttributedString(string: new, attributes: block.text.attributes(at: 0, effectiveRange: nil)))
+                }
+                for (word, kind) in [("CONTENTS", PDFAnnotationSubtype.highlight), ("Local", .underline), ("Area", .strikeOut)] {
+                    guard let hit = doc.findString(word, withOptions: []).first else { throw CocoaError(.fileReadUnknown) }
+                    studio.markup(hit, kind: kind, color: .blue)
+                }
+                studio.undo()
+                try check(doc.page(at: 0)?.annotations.count == 2, "markup undo")
+                studio.redo()
+                let output = try studio.exportData()
+                guard let reopened = PDFDocument(data: output), let page = reopened.page(at: 0) else { throw CocoaError(.fileReadUnknown) }
+                try check(Set(page.annotations.compactMap(\.type)) == ["Highlight", "Underline", "StrikeOut"], "all markup modes persist")
+                try check(reopened.findString("Network Topologies", withOptions: []).count == 9 &&
+                          reopened.findString("02/09/2026", withOptions: []).count == 9 &&
+                          reopened.string?.contains("15/09/2026") == true, "neighbors survive")
+                try check(output.count <= doc.dataRepresentation()!.count, "compression never increases export size")
+            }
+        }
+        await runTest("PDF Studio original save and external change protection") {
+            try await MainActor.run {
+                let url = dir.appendingPathComponent("in-place.pdf")
+                try FileManager.default.copyItem(at: dir.appendingPathComponent("table.pdf"), to: url)
+                let studio = try PDFStudio(source: url)
+                let page = studio.document.page(at: 0)!
+                studio.rotate(page, by: 90)
+                let data = try studio.exportData()
+                try studio.saveOriginal(data)
+                try check(PDFDocument(url: url)?.page(at: 0)?.rotation == 90, "saves to original URL")
+                let external = Data("External version".utf8)
+                try external.write(to: url, options: .atomic)
+                var refused = false
+                do { try studio.saveOriginal(data) } catch { refused = true }
+                let contents = try Data(contentsOf: url)
+                try check(refused && contents == external, "external file preserved")
+            }
+        }
         await runTest("Fillable PDF templates retain entered values after export") {
             try await MainActor.run {
                 let studio = try PDFStudio(source: dir.appendingPathComponent("words.pdf"))
@@ -273,6 +346,12 @@ struct SazzleVerifyRunner {
                 }
                 let saved = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
                 try check(saved.pageCount == 4, "three forms inserted")
+                let extracted = try studio.extract(2...3)
+                try check(PDFDocument(data: extracted)?.pageCount == 2 && studio.document.pageCount == 4,
+                          "extraction keeps original pages")
+                let optimized = try studio.exportData(optimizeImages: true)
+                try check(PDFDocument(data: optimized)?.page(at: 1)?.annotations.first?.widgetStringValue == "Sample",
+                          "optional optimization keeps filled fields")
                 for index in 1..<saved.pageCount {
                     try check(saved.page(at: index)?.annotations.contains { $0.widgetStringValue == "Sample" } == true,
                               "saved field on form \(index)")

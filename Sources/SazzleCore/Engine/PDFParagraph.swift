@@ -6,6 +6,7 @@ import PDFKit
 public struct PDFParagraph {
     public let text: NSAttributedString
     public let frame: CGRect
+    let cell: CGRect?
     let source: PDFPage
     let background: PDFPage
     let scanRects: [CGRect]
@@ -36,17 +37,50 @@ public struct PDFParagraph {
                                                       weight: NSFontManager.shared.weight(of: font), size: points) { return match }
             return NSFont.systemFont(ofSize: points, weight: name.lowercased().contains("bold") ? .bold : .regular)
         }
-        let lines: [Line] = all.selectionsByLine().compactMap { line in
-            guard line.numberOfTextRanges(on: page) == 1 else { return nil }
-            var r = line.range(at: 0, on: page)
-            guard r.location != NSNotFound, NSMaxRange(r) <= raw.length else { return nil }
-            while r.length > 0 && raw.character(at: NSMaxRange(r) - 1) <= 32 { r.length -= 1 }
-            while r.length > 0 && raw.character(at: r.location) <= 32 { r.location += 1; r.length -= 1 }
-            let box = line.bounds(for: page)
-            guard r.length > 0, !box.isEmpty, sheet.intersects(box) else { return nil }
-            return Line(range: r, box: box, font: style(r.location, box.height))
+        let geometry = PDFVectorPage.geometry(at: point, on: page)
+        let cell = geometry?.cell
+        var lines: [Line] = []
+        // A synthetic space in PDFKit can be the entire gap between columns.
+        // Use selection bounds because characterBounds uses a different index
+        // mapping for some PDFs with generated spaces.
+        for line in all.selectionsByLine() {
+            for part in 0..<line.numberOfTextRanges(on: page) {
+                let range = line.range(at: part, on: page)
+                guard range.location != NSNotFound, NSMaxRange(range) <= raw.length else { continue }
+                var start = range.location
+                func append(until end: Int) {
+                    var r = NSRange(location: start, length: end - start)
+                    while r.length > 0 && raw.character(at: NSMaxRange(r) - 1) <= 32 { r.length -= 1 }
+                    while r.length > 0 && raw.character(at: r.location) <= 32 { r.location += 1; r.length -= 1 }
+                    guard r.length > 0, var box = page.selection(for: r)?.bounds(for: page),
+                          !box.isEmpty, sheet.intersects(box) else { return }
+                    let font = style(r.location, box.height)
+                    // A diagram may share a PDFKit line with a taller label in
+                    // another column. Restore the individual run's baseline.
+                    if box.height > font.pointSize * 1.25, let origins = geometry?.origins {
+                        let candidates = origins.filter { abs($0.x - box.minX) < 0.5 && box.minY <= $0.y && $0.y <= box.maxY }
+                        if candidates.count == 1 {
+                            box.origin.y = candidates[0].y + font.descender
+                            box.size.height = font.pointSize
+                        }
+                    }
+                    lines.append(Line(range: r, box: box, font: font))
+                }
+                for i in range.location..<NSMaxRange(range) where raw.character(at: i) <= 32 {
+                    let gap = page.selection(for: NSRange(location: i, length: 1))?.bounds(for: page)
+                    if raw.character(at: i) < 32 || (gap?.width ?? 0) > max(4, (gap?.height ?? 0) * 0.85) {
+                        append(until: i)
+                        start = i + 1
+                    }
+                }
+                append(until: NSMaxRange(range))
+            }
         }
-        let hits = lines.indices.filter { lines[$0].box.insetBy(dx: -1, dy: -1).contains(point) }
+        if let cell {
+            lines = lines.filter { cell.contains(CGPoint(x: $0.box.midX, y: $0.box.midY)) }
+                .sorted { $0.box.midY > $1.box.midY }
+        }
+        let hits = lines.indices.filter { cell != nil || lines[$0].box.insetBy(dx: -1, dy: -1).contains(point) }
         guard let hit = hits.min(by: { abs(lines[$0].box.midY - point.y) < abs(lines[$1].box.midY - point.y) }) else { return nil }
         guard page.rotation % 360 == 0 else { throw PDFVectorPage.failure("Rotate this page upright before editing its text.") }
         func adjacent(_ a: Line, _ b: Line) -> Bool {
@@ -93,7 +127,7 @@ public struct PDFParagraph {
             text.append(piece)
         }
         let other = lines.indices.filter { !(start...end).contains($0) }.map { lines[$0].box }
-        let right = other.filter { $0.minX >= bounds.maxX && $0.maxY > bounds.minY && $0.minY < bounds.maxY }
+        let right = cell.map { $0.maxX - 1 } ?? other.filter { $0.minX >= bounds.maxX && $0.maxY > bounds.minY && $0.minY < bounds.maxY }
             .map(\.minX).min() ?? sheet.maxX
         if start == end { width = max(width, min(sheet.width * 0.75, width + em * 12)) }
         width = min(width + 1, centered ? 2 * min(bounds.midX - sheet.minX, right - bounds.midX) : right - bounds.minX)
@@ -105,17 +139,9 @@ public struct PDFParagraph {
             ($0.box, attributed.attributedSubstring(from: $0.range))
         }
         guard width > 1 else { return nil }
-        let (background, masks) = try PDFVectorPage.removing(boxes, from: page)
-        // Refuse edits that would also remove a neighboring column or caption.
-        let remaining = (background.string ?? "").filter { !$0.isWhitespace }
-        for index in lines.indices where !(start...end).contains(index) {
-            let expected = raw.substring(with: lines[index].range).filter { !$0.isWhitespace }
-            if !expected.isEmpty && !remaining.contains(expected) {
-                throw PDFVectorPage.failure("This text shares a layout with another part of the page. No changes were made.")
-            }
-        }
+        let (background, masks) = try PDFVectorPage.removing(boxes, from: page, expected: text.string)
         return PDFParagraph(text: text, frame: CGRect(x: x, y: top - step * CGFloat(group.count),
-                            width: width, height: step * CGFloat(group.count)), source: page,
+                            width: width, height: step * CGFloat(group.count)), cell: cell, source: page,
                             background: background, scanRects: masks, lineRects: boxes,
                             following: following)
     }
@@ -132,7 +158,19 @@ public struct PDFParagraph {
         let dy: CGFloat
     }
 
-    func render(_ value: NSAttributedString, preview: Bool = false) throws -> ([PDFPage], [Placement]) {
+    // Keep independent edits on a page in one Quartz pass. Redrawing each
+    // earlier replacement as an embedded PDF produces a font subset per edit.
+    final class Edits {
+        let base: PDFPage
+        let entries: [(CGRect, NSAttributedString)]
+        init(base: PDFPage, entries: [(CGRect, NSAttributedString)]) {
+            self.base = base
+            self.entries = entries
+        }
+    }
+
+    func render(_ value: NSAttributedString, preview: Bool = false,
+                previousEdits: Edits? = nil) throws -> ([PDFPage], [Placement], Edits?) {
         let storage = NSTextStorage(attributedString: value)
         let layout = NSLayoutManager()
         let container = NSTextContainer(size: CGSize(width: frame.width, height: .greatestFiniteMagnitude))
@@ -168,7 +206,10 @@ public struct PDFParagraph {
             top -= height
             previous += height
         }
-        if page > 0 || previous > frame.height + 1 {
+        if let cell, page > 0 || top < cell.minY - 0.5 {
+            throw PDFVectorPage.failure("The text extends beyond this cell. Use ⌘− to reduce the text size or choose a wider cell.")
+        }
+        if cell == nil && (page > 0 || previous > frame.height + 1) {
             var baseline = frame.minY
             var offset: CGFloat = 0
             for (box, _) in following {
@@ -184,8 +225,20 @@ public struct PDFParagraph {
         }
         var base = background
         var masks = scanRects
+        var edits: Edits?
         if !placements.isEmpty {
             (base, masks) = try PDFVectorPage.removing(lineRects + placements.map(\.box), from: source)
+        } else if !preview, chunks.count == 1, masks.isEmpty, previous <= frame.height + 1 {
+            var entries: [(CGRect, NSAttributedString)] = []
+            if let prior = previousEdits,
+               !prior.entries.contains(where: { $0.0.intersects(frame) }),
+               let stripped = try? PDFVectorPage.removing(lineRects, from: prior.base, expected: text.string),
+               stripped.1.isEmpty {
+                base = stripped.0
+                entries = prior.entries
+            }
+            entries.append((frame, NSAttributedString(attributedString: value)))
+            edits = Edits(base: base, entries: entries)
         }
         let pages = try chunks.indices.prefix(preview ? 1 : chunks.count).map { index -> PDFPage in
             let data = try PDFVectorPage.write(source.bounds(for: .mediaBox)) { context in
@@ -211,6 +264,19 @@ public struct PDFParagraph {
                 NSGraphicsContext.saveGraphicsState()
                 defer { NSGraphicsContext.restoreGraphicsState() }
                 NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+                if let edits {
+                    for (rect, string) in edits.entries.dropLast() {
+                        let prior = NSTextStorage(attributedString: string)
+                        let manager = NSLayoutManager()
+                        let box = NSTextContainer(size: CGSize(width: rect.width, height: .greatestFiniteMagnitude))
+                        box.lineFragmentPadding = 0
+                        manager.addTextContainer(box)
+                        prior.addLayoutManager(manager)
+                        manager.ensureLayout(for: box)
+                        manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: box),
+                                           at: CGPoint(x: rect.minX - frame.minX, y: -rect.maxY))
+                    }
+                }
                 for (range, origin) in chunks[index] {
                     layout.drawGlyphs(forGlyphRange: range, at: CGPoint(x: 0, y: -origin))
                 }
@@ -219,6 +285,6 @@ public struct PDFParagraph {
             result.setBounds(sheet, for: .cropBox)
             return result
         }
-        return (pages, placements)
+        return (pages, placements, edits)
     }
 }
