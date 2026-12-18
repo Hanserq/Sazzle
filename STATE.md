@@ -8,3 +8,5 @@ Limits include font substitution, scanned backgrounds, rotated pages, complex te
 
 Verify sequentially with export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 swift build && swift run SazzleVerify && ./scripts/build-app.sh
+
+PDF Studio now includes a Craft-themed multi-tab workspace (`All tools`, `Read`, `Edit`, `Annotate`, `Organize`, `Protect`, `E-Sign`), `⌘K` command palette, permanent redaction, password protection and permissions, annotation flattening, business stamps, review statuses, page crop grid, Bates headers/footers, bookmarks, metadata editor, PNG/JPEG/Text export, and persistent Signature Vault.

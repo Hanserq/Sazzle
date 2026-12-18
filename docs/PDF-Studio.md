@@ -1,32 +1,28 @@
 # PDF Studio for macOS
 
-## Editing and review
+## Craft Workspace & Navigation
+
+PDF Studio runs as a full-featured application inside Sazzle with multi-document tabs, Dark and Light Craft themes, resizable chrome, an underlined mode ribbon (`All tools`, `Read`, `Edit`, `Annotate`, `Organize`, `Protect`, `E-Sign`), a collapsible left **All tools** drawer, a floating bottom canvas dock (`Hand`, `Select`, `Move`, `Region`, `Text`, `Highlight`, `Redact`, `Stamp`, `Ink`, `Field`), a contextual action bar, a far-right icon rail (`Comments`, `Bookmarks`, `Thumbnails`, `Form Fields`, `Info`), and a `⌘K` Quick Actions command palette.
 
 | Goal | How to do it |
 | --- | --- |
-| Edit text | In Select, click existing text. Use ⌘B or ⌘I for emphasis, ⌘− or ⌘+ for size. With no selected characters these commands affect the block. Apply with ⌘Return or a click outside. Escape cancels. |
-| Edit a table | Click inside a ruled cell. Existing text opens in place. Click an empty cell and type to create a fillable field. For grids without detectable borders, drag with Field. |
-| Annotate | Choose Highlight, Underline or Strike in the top bar and drag across text. The tool stays active. Click it again or choose Select to leave markup mode. Selecting text first also works. |
-| Review | Open the speech bubble in the header. Filter by type or note content. Click a row to jump to its page, change its color or delete it. |
-| Add artwork | Choose Image, pick a file and drag the destination. The aspect ratio is preserved. Line and Arrow use the current stroke and color. |
-| Move | Drag a paragraph or annotation with Move. Option-drag targets one text line. For artwork, use Region to draw a rectangle and drag its contents. |
-| Find | ⌘F focuses search. Aa toggles case sensitivity. ⌘G and ⇧⌘G step through matches in either direction. |
-| Navigate | Type a page number in the bottom bar and press Return. The zoom menu offers page fit, width fit and fixed percentages. |
-| Extract | Pages → Extract pages saves an inclusive range as a separate PDF. The working document retains those pages. |
-| Print | Use the printer button or ⌘P. |
+| Edit text & cells | In `Select`, click text or ruled table cells to edit inline. Use `⌘B`/`⌘I` for emphasis and `⌘−`/`⌘+` for size. Apply with `⌘Return` or clicking outside; `Escape` cancels. Complex encodings fall back cleanly to visual mask replacement. |
+| Move & layout | Drag paragraphs/annotations with `Move`, `Option`-drag one text line, or drag a rectangle with `Region` to reposition artwork. Use `Hand` to pan. |
+| Read comfortably | Switch to `Read` mode for Continuous, Single Page, or Two-Up layouts and Paper, Sepia, or Night reading tones. |
+| Annotate & review | Drag with `Highlight`, `Underline`, `Strike`, `Line`, `Arrow`, or `Note`, or place business stamps (`APPROVED`, `CONFIDENTIAL`, `DRAFT`, `FINAL`, `PAID`, `REVIEWED`, `VOID`). Open `Comments` on the right rail to filter by review status (`Accepted`, `Rejected`, `Resolved`), reply, recolor, or delete. |
+| Redact permanently | Drag rectangles or select text with `Redact` (`Redaction` marks), then click **Apply Redactions**. Redacted text and pixels are permanently removed from the content stream / image buffer so redacted words cannot be found or copied. |
+| Crop, Bates & organize | In `Organize` (or the contextual grid view), crop pages (`Crop`), reset crop, multi-select to duplicate/rotate/delete/extract pages, or add Headers, Footers, and Bates stamps (`SAZ-0001`). |
+| Sign & fill forms | Click **Highlight Fields** in the form banner when interactive widgets are present. Open `E-Sign` or `Form Fields` to draw or import signatures saved persistently to Sazzle's Signature Vault. |
+| Protect, metadata & export | Set user/owner passwords and print/copy/edit permissions (`Protect`), edit PDF title/author/subject/keywords (`Metadata`), add outline entries (`Bookmarks`), export pages as PNG/JPEG/Text, or flatten annotations and compact output via `⌘S`. |
+| Find & navigate | Press `⌘F` for search (`⌘G`/`⇧⌘G` next/previous, `Aa` case sensitivity), `⌘K` for commands, and `⌘P` to print. |
 
-## Saving
+## Verification & Limits
 
-⌘S opens a size comparison and two destinations. Save to Original checks for outside changes before replacing the file atomically. Save as New File opens a location picker. Choose an unused name to keep both versions. Saving closes the editor.
+Run sequentially:
 
-The default export recompresses compatible Quartz streams without changing the decoded bytes. Independent text replacements can share font subsets. New fonts, OCR and annotations may still increase the final size. Screen optimization is optional and can reduce picture quality. The exported PDF is reopened for validation.
+```bash
+export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+swift build && swift run SazzleVerify && ./scripts/build-app.sh
+```
 
-## Design references
-
-The [PDFCraft overview](https://getartcraft.com/apps/pdfcraft) informed the review and page tools. Its [annotation code](https://github.com/storytold/pdfcraft/blob/main/crates/annot/src/create.rs) groups text markup by kind. Its [save implementation](https://github.com/storytold/pdfcraft/blob/main/crates/engine/src/session/save.rs) distinguishes incremental updates from full rewrites and validates output. Sazzle uses its own Swift implementation with PDFKit, Quartz and TextKit, and writes complete PDFs.
-
-## Verification and limits
-
-SazzleVerify covers positioned headings, continuation pages, table edits, repeated neighboring values, markup undo and redo, field persistence, page extraction, in-place saving and conflicts. For a hands-on check, drag across several lines at different zoom levels, reopen both save destinations and inspect the result in Preview.
-
-Cell detection depends on the PDF's drawing instructions. Table borders stay fixed and overflowing cells may need smaller text. Complex encodings, rotated text and unavailable fonts can limit exact editing. Artwork inside a Region includes its background. Screen optimization is intended for reading copies. Editing an already digitally signed file can invalidate its signature.
+`SazzleVerify` tests inline paragraph reflow, continuation pages, ruled tables, Vision OCR, fillable forms, save-original conflict checks, permanent redaction, AES/PDF password encryption and access permissions, annotation flattening, stamps, review statuses, cropping, metadata, Bates numbering, bookmarks, and signature vault persistence. Complex encodings, rotated fonts, and editing digitally signed PDFs still have CoreGraphics/PDFKit limits documented in `STATE.md`.

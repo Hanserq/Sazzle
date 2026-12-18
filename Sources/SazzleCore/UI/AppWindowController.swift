@@ -424,6 +424,9 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
                 self.hideOrb()
             }
         }
+        vm.orbMiniaturize = { [weak self] in
+            self?.orbPanel.miniaturize(nil)
+        }
         vm.onConversionFinished = { [weak self] _ in
             guard let self else { return }
             if !self.vm.settingsStore.stored.keepOrbVisible {
@@ -682,6 +685,10 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
     private var preEditorOrbFrame: NSRect?
 
     private func resizeOrbWindow(for panel: ActiveSidePanel, preset: String) {
+        if !panel.isEditor {
+            orbPanel.styleMask.remove(.resizable)
+            orbPanel.minSize = .zero
+        }
         if !panel.isEditor, let saved = preEditorOrbFrame {
             preEditorOrbFrame = nil
             let origin = ScreenLayout.clampOrigin(saved.origin, size: saved.size, visibleFrame: activeVisibleFrame(around: saved))
@@ -706,6 +713,8 @@ public final class SazzleAppDelegate: NSObject, NSApplicationDelegate, NSMenuDel
         case .editor, .pdfEditor:
             guard preEditorOrbFrame == nil else { return }
             preEditorOrbFrame = orbPanel.frame
+            orbPanel.styleMask.insert(.resizable)
+            orbPanel.minSize = NSSize(width: 900, height: 600)
             nextFrame = ScreenLayout.editorFrame(in: vf)
             orbPanel.makeKey()
         case .workshop, .pages, .summary:

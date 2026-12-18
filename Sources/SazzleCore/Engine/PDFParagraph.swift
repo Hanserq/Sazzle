@@ -139,7 +139,15 @@ public struct PDFParagraph {
             ($0.box, attributed.attributedSubstring(from: $0.range))
         }
         guard width > 1 else { return nil }
-        let (background, masks) = try PDFVectorPage.removing(boxes, from: page, expected: text.string)
+        let background: PDFPage
+        let masks: [CGRect]
+        if let stripped = try? PDFVectorPage.removing(boxes, from: page, expected: text.string) {
+            background = stripped.0
+            masks = stripped.1
+        } else {
+            background = page
+            masks = boxes.map { $0.insetBy(dx: -1.0, dy: -max(1.5, $0.height * 0.14)) }
+        }
         return PDFParagraph(text: text, frame: CGRect(x: x, y: top - step * CGFloat(group.count),
                             width: width, height: step * CGFloat(group.count)), cell: cell, source: page,
                             background: background, scanRects: masks, lineRects: boxes,

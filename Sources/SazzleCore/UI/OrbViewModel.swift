@@ -86,6 +86,7 @@ public final class OrbViewModel: ObservableObject {
     public var onHideOrb: (() -> Void)?
     public var onWheelCancelled: (() -> Void)?
     public var onConversionFinished: ((Bool) -> Void)?
+    public var orbMiniaturize: (() -> Void)?
 
     public static let navDwellInterval: TimeInterval = 0.20
 

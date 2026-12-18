@@ -227,3 +227,111 @@ private struct QuartzContent {
         }
     }
 }
+
+extension PDFVectorPage {
+    /// Permanently removes text and pixels inside `rects` and paints solid redaction bars.
+    static func redact(_ rects: [CGRect], on page: PDFPage, fillColor: NSColor) throws -> PDFPage {
+        let valid = rects.filter { !$0.isEmpty }
+        guard !valid.isEmpty, let source = page.pageRef else { return page }
+        let media = page.bounds(for: .mediaBox)
+        let crop = page.bounds(for: .cropBox)
+
+        // Collect every individual word whose midpoint or significant overlap falls inside any redaction rect.
+        var hitWordBoxes: [CGRect] = []
+        if page.numberOfCharacters > 0 {
+            let raw = (page.string ?? "") as NSString
+            var start = 0
+            for end in 0...raw.length where end == raw.length || raw.character(at: end) <= 32 {
+                defer { start = end + 1 }
+                guard end > start,
+                      let box = page.selection(for: NSRange(location: start, length: end - start))?.bounds(for: page),
+                      !box.isEmpty else { continue }
+                let overlaps = valid.contains { r in
+                    let inter = r.intersection(box)
+                    return !inter.isEmpty && (inter.width * inter.height >= box.width * box.height * 0.25 || r.contains(CGPoint(x: box.midX, y: box.midY)))
+                }
+                if overlaps { hitWordBoxes.append(box) }
+            }
+        }
+
+        // Fast vector path: strip all intersecting text runs cleanly from the stream and paint opaque redaction rects.
+        if hitWordBoxes.isEmpty || ((try? removing(hitWordBoxes, from: page)) != nil) {
+            let base = hitWordBoxes.isEmpty ? page : (try? removing(hitWordBoxes, from: page).0) ?? page
+            let hasRemainingSecret = valid.contains { r in
+                guard base.numberOfCharacters > 0,
+                      let str = base.selection(for: r)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                return !str.isEmpty
+            }
+            if !hasRemainingSecret, let baseRef = base.pageRef {
+                let data = try write(media) { context in
+                    context.drawPDFPage(baseRef)
+                    context.setFillColor(fillColor.cgColor)
+                    for r in valid { context.fill(r) }
+                }
+                let out = try self.page(data)
+                out.rotation = page.rotation
+                out.setBounds(crop, for: .cropBox)
+                return out
+            }
+        }
+
+        // Guaranteed-burn fallback: rasterize page at crisp 220 DPI, paint over redaction regions,
+        // re-run Vision OCR ONLY outside redaction boxes so zero redacted text survives anywhere.
+        let scale: CGFloat = min(3.0, 3200.0 / max(media.width, media.height, 1))
+        let pw = max(1, Int((media.width * scale).rounded()))
+        let ph = max(1, Int((media.height * scale).rounded()))
+        guard let bitmap = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        bitmap.setFillColor(NSColor.white.cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: pw, height: ph))
+        bitmap.saveGState()
+        bitmap.scaleBy(x: scale, y: scale)
+        bitmap.translateBy(x: -media.minX, y: -media.minY)
+        bitmap.drawPDFPage(source)
+        bitmap.setFillColor(fillColor.cgColor)
+        for r in valid { bitmap.fill(r) }
+        bitmap.restoreGState()
+        guard let burned = bitmap.makeImage() else { throw CocoaError(.fileWriteUnknown) }
+
+        // Mask redactions white on OCR input image so OCR cannot hallucinate artifacts on edges.
+        let ocrLines: [(String, CGRect)]
+        if let ocrCtx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+            ocrCtx.draw(burned, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+            ocrCtx.saveGState()
+            ocrCtx.scaleBy(x: scale, y: scale)
+            ocrCtx.translateBy(x: -media.minX, y: -media.minY)
+            ocrCtx.setFillColor(NSColor.white.cgColor)
+            for r in valid { ocrCtx.fill(r.insetBy(dx: -2, dy: -2)) }
+            ocrCtx.restoreGState()
+            if let cleanImg = ocrCtx.makeImage(), let obs = try? PDFEngine.recognizeLines(in: cleanImg) {
+                ocrLines = obs.compactMap { o in
+                    guard let s = o.topCandidates(1).first?.string, !s.isEmpty else { return nil }
+                    let imgRect = CGRect(x: o.boundingBox.minX * CGFloat(pw), y: o.boundingBox.minY * CGFloat(ph),
+                                         width: o.boundingBox.width * CGFloat(pw), height: o.boundingBox.height * CGFloat(ph))
+                    let pdfRect = CGRect(x: media.minX + imgRect.minX / scale, y: media.minY + imgRect.minY / scale,
+                                         width: imgRect.width / scale, height: imgRect.height / scale)
+                    return valid.contains(where: { $0.intersects(pdfRect) }) ? nil : (s, pdfRect)
+                }
+            } else {
+                ocrLines = []
+            }
+        } else {
+            ocrLines = []
+        }
+
+        let data = try write(media) { context in
+            context.draw(burned, in: media)
+            context.setTextDrawingMode(.invisible)
+            for (txt, r) in ocrLines { PDFEngine.drawInvisibleOCRString(txt, in: r, context: context) }
+        }
+        let out = try self.page(data)
+        out.rotation = page.rotation
+        out.setBounds(crop, for: .cropBox)
+        return out
+    }
+}

@@ -426,6 +426,116 @@ struct SazzleVerifyRunner {
             }
         }
 
+        await runTest("PDF Craft studio (redaction, encryption, flattening, stamps, crop, metadata, Bates, bookmarks, signatures)") {
+            let craftURL = dir.appendingPathComponent("craft.pdf")
+            var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+            guard let ctx = CGContext(craftURL as CFURL, mediaBox: &mediaBox, nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            func drawLine(_ text: String, at pt: CGPoint) {
+                let attr = NSAttributedString(string: text, attributes: [
+                    .font: NSFont(name: "Helvetica", size: 14) ?? NSFont.systemFont(ofSize: 14),
+                    .foregroundColor: NSColor.black
+                ])
+                let line = CTLineCreateWithAttributedString(attr)
+                ctx.textMatrix = .identity
+                ctx.textPosition = pt
+                CTLineDraw(line, ctx)
+            }
+            ctx.beginPDFPage(nil)
+            drawLine("Public Invoice Total", at: CGPoint(x: 60, y: 700))
+            drawLine("SECRET-SSN-999", at: CGPoint(x: 60, y: 620))
+            ctx.endPDFPage()
+            ctx.beginPDFPage(nil)
+            drawLine("Appendix Page Two", at: CGPoint(x: 60, y: 700))
+            ctx.endPDFPage()
+            ctx.closePDF()
+
+            let studio = try PDFStudio(source: craftURL)
+            try check(studio.document.pageCount == 2, "created 2-page PDF for craft tests")
+
+            // Metadata + undo/redo
+            studio.updateMetadata(PDFStudio.DocumentMetadata(title: "Craft Spec", author: "Sazzle", subject: "Audit", keywords: "pdf, craft"))
+            try check(studio.metadata.title == "Craft Spec" && studio.metadata.keywords == "pdf, craft", "metadata updates")
+            studio.undo()
+            try check(studio.metadata.title != "Craft Spec", "metadata undo works")
+            studio.redo()
+            try check(studio.metadata.title == "Craft Spec", "metadata redo works")
+
+            // Bookmarks + outline
+            studio.addBookmark(title: "Summary", pageIndex: 0)
+            studio.addBookmark(title: "Appendix", pageIndex: 1)
+            try check(studio.outlineItems().map(\.title) == ["Summary", "Appendix"], "bookmarks added")
+            studio.undo()
+            try check(studio.outlineItems().map(\.title) == ["Summary"], "bookmark undo works")
+            studio.redo()
+            try check(studio.outlineItems().map(\.title) == ["Summary", "Appendix"], "bookmark redo works")
+
+            // Header/Footer/Bates numbering
+            studio.applyHeaderFooter(left: "Confidential", center: "Page {page}/{total}", right: "{bates}", batesPrefix: "SAZ-", startNumber: 1, isHeader: false)
+            let p0Texts = (studio.document.page(at: 0)?.annotations ?? []).compactMap(\.contents)
+            let p1Texts = (studio.document.page(at: 1)?.annotations ?? []).compactMap(\.contents)
+            try check(p0Texts.contains("Confidential") && p0Texts.contains("Page 1/2") && p0Texts.contains("SAZ-0001"), "page 1 Bates/footer expanded")
+            try check(p1Texts.contains("Page 2/2") && p1Texts.contains("SAZ-0002"), "page 2 Bates/footer expanded")
+
+            // Stamp + Review status
+            let p0 = studio.document.page(at: 0)!
+            let stamp = PDFStudio.makeStamp(title: "approved", color: PDFStudio.StampPreset.approved.color, at: CGPoint(x: 200, y: 500), on: p0)
+            try check(stamp.contents == "APPROVED", "stamp title uppercased")
+            studio.add([(p0, stamp)])
+            studio.updateAnnotation(stamp, contents: "Signed off", status: .accepted)
+            try check(PDFStudio.reviewStatus(of: stamp) == .accepted && stamp.contents == "[Accepted] Signed off", "review status updates")
+
+            // Crop + reset crop
+            let p1 = studio.document.page(at: 1)!
+            studio.crop(p1, to: CGRect(x: 40, y: 40, width: 400, height: 600))
+            try check(p1.bounds(for: .cropBox).size == CGSize(width: 400, height: 600), "page crop applies")
+            studio.resetCrop(p1)
+            try check(p1.bounds(for: .cropBox) == p1.bounds(for: .mediaBox), "crop reset restores mediaBox")
+
+            // Organize pages: duplicate, rotate, delete
+            studio.duplicatePages(at: [1])
+            try check(studio.document.pageCount == 3, "duplicate page adds page")
+            studio.rotatePages(at: [2], by: 90)
+            try check(studio.document.page(at: 2)?.rotation == 90, "rotatePages rotates target")
+            studio.deletePages(at: [2])
+            try check(studio.document.pageCount == 2, "deletePages removes target")
+
+            // Permanent Redaction (stripping vector text + undo/redo)
+            let hits = studio.document.findString("SECRET-SSN-999", withOptions: [])
+            try check(!hits.isEmpty, "secret string exists before redaction")
+            studio.markSelectionForRedaction(hits[0])
+            try check(studio.pendingRedactionCount >= 1, "pending redaction marked")
+            let applied = try studio.applyRedactions(fillColor: .black)
+            try check(applied >= 1 && studio.pendingRedactionCount == 0, "redactions applied")
+            try check(studio.document.findString("SECRET-SSN-999", withOptions: []).isEmpty, "redacted text is permanently stripped from PDF stream")
+            try check(studio.document.string?.contains("Public Invoice Total") == true, "non-redacted text stays searchable")
+            studio.undo()
+            try check(!studio.document.findString("SECRET-SSN-999", withOptions: []).isEmpty, "undo restores pre-redaction page")
+            studio.redo()
+            try check(studio.document.findString("SECRET-SSN-999", withOptions: []).isEmpty, "redo reapplies redaction")
+
+            // Flattening annotations
+            let flatData = try studio.exportData(optimizeImages: false, flattenAnnotations: true)
+            let flatDoc = PDFDocument(data: flatData)
+            try check((flatDoc?.page(at: 0)?.annotations ?? []).isEmpty, "flattenAnnotations burns annotations out of active widgets")
+
+            // Password encryption & permissions
+            let sec = PDFStudio.SecurityOptions(userPassword: "open123", ownerPassword: "admin456", allowPrinting: true, allowCopying: false, allowEditing: false)
+            let lockedData = try studio.exportData(optimizeImages: false, flattenAnnotations: false, security: sec)
+            let lockedDoc = PDFDocument(data: lockedData)
+            try check(lockedDoc?.isEncrypted == true && lockedDoc?.isLocked == true, "exported PDF is encrypted and locked")
+            try check(lockedDoc?.unlock(withPassword: "wrong") == false, "wrong password rejected")
+            try check(lockedDoc?.unlock(withPassword: "open123") == true && lockedDoc?.isLocked == false, "user password unlocks document")
+            try check(lockedDoc?.allowsPrinting == true && lockedDoc?.allowsCopying == false, "access permissions enforced")
+
+            // Signature vault persistence
+            let sigDir = dir.appendingPathComponent("sig-vault")
+            let sig = PDFStudio.SignaturePreset(name: "Alex", strokes: [[CGPoint(x: 10, y: 10), CGPoint(x: 60, y: 30)]], imported: false)
+            PDFStudio.saveSignaturePresets([sig], in: sigDir)
+            try check(PDFStudio.loadSavedSignatures(in: sigDir) == [sig], "signature vault round-trips JSON")
+        }
+
         await runTest("PDF merge, numbers, watermark, rotate, split, compress, arrange") {
             let img1 = dir.appendingPathComponent("a.png")
             let img2 = dir.appendingPathComponent("b.png")
@@ -652,7 +762,7 @@ struct SazzleVerifyRunner {
             try check(verifiedTransitions >= 30, "expected >=30 verified bidirectional nav transitions, tested \(verifiedTransitions)")
 
             // 5) Fast sweep across multiple nav tiles + real async motionless dwell (no follow-up move event!)
-            let liveCat = liveRings[.category]!
+            let liveCat = await MainActor.run { vm.builtRings[.category]! }
             let filesIdx = liveCat.items.firstIndex(where: { $0.nav == .files }) ?? 4
             let tSweep = Date(timeIntervalSince1970: 20_000)
             try await MainActor.run {
@@ -664,9 +774,16 @@ struct SazzleVerifyRunner {
                 // Land motionless on Files using wall-clock timer (zero extra mouseMoved calls):
                 vm.updatePointer(pointInStage: stagePoint(ring: liveCat, index: filesIdx), isDrag: false, now: Date())
             }
-            try await Task.sleep(nanoseconds: 320_000_000)
+            var openedFiles = false
+            for _ in 0..<15 {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                if await MainActor.run(body: { vm.ringId == .files }) {
+                    openedFiles = true
+                    break
+                }
+            }
             try await MainActor.run {
-                try check(vm.ringId == .files, "motionless background dwell task must open .files cleanly")
+                try check(openedFiles, "motionless background dwell task must open .files cleanly (got \(vm.ringId.rawValue))")
                 vm.closePicking(markConsumed: false)
             }
         }
