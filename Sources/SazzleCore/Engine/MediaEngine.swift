@@ -193,6 +193,11 @@ public enum MediaEngine {
         }
     }
 
+    private final class SendableRef<T>: @unchecked Sendable {
+        let value: T
+        init(_ value: T) { self.value = value }
+    }
+
     public static func compressMedia(
         input: URL,
         isVideo: Bool,
@@ -208,10 +213,12 @@ public enum MediaEngine {
             if let ffmpegPath {
                 var args = ["-y", "-i", input.path]
                 args += ["-vf", "scale=-2:'min(\(maxHeight),ih)'"]
-                args += ["-c:v", "libx264", "-b:v", "\(videoKbps)k", "-maxrate", "\(Int(Double(videoKbps) * 1.4))k", "-bufsize", "\(videoKbps * 2)k"]
+                args += ["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]
+                args += ["-b:v", "\(videoKbps)k", "-maxrate", "\(Int(Double(videoKbps) * 1.35))k", "-bufsize", "\(videoKbps * 2)k"]
+                if mono { args += ["-ac", "1"] }
                 args += ["-c:a", "aac", "-b:a", "\(audioKbps)k", "-movflags", "+faststart", outURL.path]
                 try runCommand(ffmpegPath, args: args, name: input.lastPathComponent)
-            } else {
+            } else if (try? compressVideoNative(input: input, output: outURL, videoKbps: videoKbps, maxHeight: maxHeight, audioKbps: audioKbps, mono: mono)) != true {
                 let preset = maxHeight <= 480 ? "Preset640x480" : (maxHeight <= 720 ? "Preset1280x720" : "PresetMediumQuality")
                 try runCommand("/usr/bin/avconvert", args: ["--source", input.path, "--output", outURL.path, "--preset", preset, "--replace"], name: input.lastPathComponent)
             }
@@ -225,10 +232,144 @@ public enum MediaEngine {
                 args += ["-c:a", ext == "mp3" ? "libmp3lame" : "aac", "-b:a", "\(audioKbps)k", outURL.path]
                 try runCommand(ffmpegPath, args: args, name: input.lastPathComponent)
             } else {
-                try runCommand("/usr/bin/afconvert", args: ["-f", "m4af", "-d", "aac", "-b", "\(audioKbps * 1000)", input.path, outURL.path], name: input.lastPathComponent)
+                var afArgs = ["-f", "m4af", "-d", "aac", "-b", "\(audioKbps * 1000)"]
+                if mono { afArgs += ["-c", "1"] }
+                afArgs += [input.path, outURL.path]
+                try runCommand("/usr/bin/afconvert", args: afArgs, name: input.lastPathComponent)
             }
             return .file(input: input, output: outURL)
         }
+    }
+
+    private static func compressVideoNative(
+        input: URL,
+        output: URL,
+        videoKbps: Int,
+        maxHeight: Int,
+        audioKbps: Int,
+        mono: Bool
+    ) throws -> Bool {
+        let meta = try syncLoad {
+            let asset = AVURLAsset(url: input)
+            let vTracks = try await asset.loadTracks(withMediaType: .video)
+            guard let vTrack = vTracks.first else { return nil as (AVURLAsset, AVAssetTrack, CGSize, CGAffineTransform, AVAssetTrack?)? }
+            let natural = try await vTrack.load(.naturalSize)
+            let pref = try await vTrack.load(.preferredTransform)
+            let aTrack = (try await asset.loadTracks(withMediaType: .audio)).first
+            return (asset, vTrack, natural, pref, aTrack)
+        }
+        guard let (asset, vTrack, natural, pref, aTrack) = meta else { return false }
+
+        let orientedRect = CGRect(origin: .zero, size: natural).applying(pref)
+        let orientedH = max(2.0, abs(orientedRect.height))
+        let scaleFactor = orientedH > CGFloat(maxHeight) ? CGFloat(maxHeight) / orientedH : 1.0
+        func even(_ v: CGFloat) -> Int { max(2, ((Int(v.rounded()) + 1) / 2) * 2) }
+        let writerW = even(natural.width * scaleFactor)
+        let writerH = even(natural.height * scaleFactor)
+
+        let reader = try AVAssetReader(asset: asset)
+        let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        vOut.alwaysCopiesSampleData = false
+        guard reader.canAdd(vOut) else { return false }
+        reader.add(vOut)
+
+        let codec: AVVideoCodecType = videoKbps <= 1200 ? .hevc : .h264
+        let vSettings: [String: Any] = [
+            AVVideoCodecKey: codec,
+            AVVideoWidthKey: writerW,
+            AVVideoHeightKey: writerH,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: videoKbps * 1000,
+                AVVideoMaxKeyFrameIntervalKey: 60
+            ]
+        ]
+        guard writer.canApply(outputSettings: vSettings, forMediaType: .video) else { return false }
+        let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: vSettings)
+        vIn.expectsMediaDataInRealTime = false
+        vIn.transform = pref
+        guard writer.canAdd(vIn) else { return false }
+        writer.add(vIn)
+
+        var aOut: AVAssetReaderTrackOutput?
+        var aIn: AVAssetWriterInput?
+        if let aTrack {
+            let ao = AVAssetReaderTrackOutput(track: aTrack, outputSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 44100,
+                AVNumberOfChannelsKey: mono ? 1 : 2,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ])
+            ao.alwaysCopiesSampleData = false
+            let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 44100,
+                AVNumberOfChannelsKey: mono ? 1 : 2,
+                AVEncoderBitRateKey: audioKbps * 1000
+            ])
+            ai.expectsMediaDataInRealTime = false
+            if reader.canAdd(ao) && writer.canAdd(ai) {
+                reader.add(ao)
+                writer.add(ai)
+                aOut = ao
+                aIn = ai
+            }
+        }
+
+        guard reader.startReading(), writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: .zero)
+
+        let group = DispatchGroup()
+        group.enter()
+        let vQueue = DispatchQueue(label: "sazzle.compress.video")
+        let vRef = SendableRef((vOut, vIn))
+        vIn.requestMediaDataWhenReady(on: vQueue) {
+            let (ro, wi) = vRef.value
+            while wi.isReadyForMoreMediaData {
+                if let sample = ro.copyNextSampleBuffer() {
+                    if !wi.append(sample) { break }
+                } else {
+                    wi.markAsFinished()
+                    group.leave()
+                    break
+                }
+            }
+        }
+
+        if let ao = aOut, let ai = aIn {
+            group.enter()
+            let aQueue = DispatchQueue(label: "sazzle.compress.audio")
+            let aRef = SendableRef((ao, ai))
+            ai.requestMediaDataWhenReady(on: aQueue) {
+                let (ro, wi) = aRef.value
+                while wi.isReadyForMoreMediaData {
+                    if let sample = ro.copyNextSampleBuffer() {
+                        if !wi.append(sample) { break }
+                    } else {
+                        wi.markAsFinished()
+                        group.leave()
+                        break
+                    }
+                }
+            }
+        }
+
+        group.wait()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting { sem.signal() }
+        sem.wait()
+        if writer.status == .completed && FileManager.default.fileExists(atPath: output.path) {
+            return true
+        }
+        try? FileManager.default.removeItem(at: output)
+        return false
     }
 
     private static func muteWithAVFoundation(input: URL, output: URL) throws {

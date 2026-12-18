@@ -1,6 +1,7 @@
 import CommonCrypto
 import Compression
 import Foundation
+import zlib
 
 public enum ArchiveEngine {
     public static let archiveTargets: Set<String> = [
@@ -252,7 +253,7 @@ public enum ArchiveEngine {
         try runBsdtarPack(inputs: inputs, target: "tar", output: tmpTar)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: zstd)
-        proc.arguments = ["-q", "-T0", tmpTar.path, "-o", output.path]
+        proc.arguments = ["-q", "-19", "-T0", tmpTar.path, "-o", output.path]
         try proc.run()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
@@ -297,7 +298,7 @@ public enum ArchiveEngine {
     private static func run7zPack(bin: String, inputs: [URL], output: URL, password: String?) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: bin)
-        var args = ["a", "-t7z", "-mx=5", "-mmt=on", output.path]
+        var args = ["a", "-t7z", "-mx=9", "-mmt=on", output.path]
         if let password, !password.isEmpty {
             args.append("-p\(password)")
             args.append("-mhe=on") // hide filenames in header
@@ -887,6 +888,35 @@ public enum PureZipWriter {
 
     public static func deflateRaw(_ data: Data) -> Data {
         guard !data.isEmpty else { return Data() }
+        var stream = z_stream()
+        let initStatus = deflateInit2_(
+            &stream,
+            Z_BEST_COMPRESSION,
+            Z_DEFLATED,
+            -MAX_WBITS,
+            9,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        if initStatus == Z_OK {
+            defer { deflateEnd(&stream) }
+            let bound = Int(deflateBound(&stream, uLong(data.count)))
+            var out = [UInt8](repeating: 0, count: max(64, bound))
+            let ok: Bool = data.withUnsafeBytes { src in
+                guard let inPtr = src.baseAddress?.assumingMemoryBound(to: Bytef.self) else { return false }
+                stream.next_in = UnsafeMutablePointer(mutating: inPtr)
+                stream.avail_in = uInt(data.count)
+                return out.withUnsafeMutableBufferPointer { dst in
+                    stream.next_out = dst.baseAddress
+                    stream.avail_out = uInt(dst.count)
+                    return deflate(&stream, Z_FINISH) == Z_STREAM_END
+                }
+            }
+            if ok && stream.total_out > 0 && Int(stream.total_out) < data.count {
+                return Data(out.prefix(Int(stream.total_out)))
+            }
+        }
         let cap = max(64, data.count + 64)
         var dst = [UInt8](repeating: 0, count: cap)
         let written = data.withUnsafeBytes { src -> Int in

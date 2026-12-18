@@ -83,7 +83,7 @@ public struct MainStageRootView: View {
         case .editor(let path, let toDownloads):
             PhotoEditorView(vm: vm, path: path, toDownloads: toDownloads)
         case .pdfEditor(let path, let toDownloads):
-            PDFStudioView(vm: vm, path: path, toDownloads: toDownloads).id(path)
+            PDFStudioView(vm: vm, path: path, toDownloads: toDownloads)
         case .pages(let path):
             PDFPagesView(vm: vm, path: path)
         case .summary:

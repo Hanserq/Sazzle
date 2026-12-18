@@ -238,7 +238,7 @@ public enum ConversionPipeline {
         }
         // 1. Compress level
         if let level = CompressLevel(rawValue: target) {
-            return try CompressEngine.compressFile(input: input, level: level, outDir: outDir, ffmpegPath: ffmpegPath)
+            return try CompressEngine.compressFile(input: input, level: level, outDir: outDir, ffmpegPath: ffmpegPath, oxipngPath: oxipngPath)
         }
 
         // 2. AI Upscale / Colorize (Photo & Video)

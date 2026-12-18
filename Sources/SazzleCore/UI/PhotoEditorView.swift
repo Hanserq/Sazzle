@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+private enum PhotoCompareMode: Equatable {
+    case off, split, holdOriginal
+}
+
 public struct PhotoEditorView: View {
     @ObservedObject public var vm: OrbViewModel
     public let path: String
@@ -8,16 +12,29 @@ public struct PhotoEditorView: View {
 
     @State private var sourceImage: CGImage?
     @State private var previewNSImage: NSImage?
+    @State private var originalNSImage: NSImage?
     @State private var foreground: (full: CGImage, preview: CGImage, detail: CGImage?)?
     @State private var cutoutTask: Task<Void, Never>?
     @State private var quality = 92
+    @State private var exportFormat: String? = nil // nil = original format
     @State private var detailSource: CGImage?
     @State private var detailFrame: (EditorEdits, NSImage)?
     @State private var edits: EditorEdits = .identity
     @State private var undoStack: [EditorEdits] = []
     @State private var redoStack: [EditorEdits] = []
-    @State private var activeTab: Int = 0 // 0 Adjust, 1 Looks, 2 Crop, 3 Resize
+    @State private var inspectorTab: PhotoInspectorTab = .light
+    @State private var showInspector = true
+    @State private var compareMode: PhotoCompareMode = .off
+    @State private var splitRatio: CGFloat = 0.5
     @State private var comparingOriginal = false
+    @State private var histogram: PhotoHistogram = .empty
+    @State private var customPresets: [EditorLook] = EditorLooks.loadCustomPresets()
+    @State private var copiedEdits: EditorEdits? = nil
+    @State private var selectedBand: HSLBand = .blue
+    @State private var selectedPointId: UUID?
+    @State private var selectivePlacementActive = false
+    @State private var healModeActive = false
+    @State private var healRadius: Double = 3.5
     @State private var loadError: String?
 
     public init(vm: OrbViewModel, path: String, toDownloads: Bool) {
@@ -40,74 +57,75 @@ public struct PhotoEditorView: View {
     @State private var saveError: String?
     @State private var previewRenderer = PhotoPreviewRenderer()
     private let mint = Color(red: 0.51, green: 0.94, blue: 0.83)
-    private static let tools = [("Adjust", "slider.horizontal.3"), ("Looks", "camera.filters"),
-                                ("Crop & Turn", "crop.rotate"), ("Resize", "arrow.up.left.and.arrow.down.right")]
 
     public var body: some View {
         VStack(spacing: 0) {
             header
-            ZStack {
-                Color.black.opacity(0.53)
-                if let previewNSImage {
-                    photo(previewNSImage)
-                } else if let loadError {
-                    Text(loadError).foregroundStyle(.red)
-                } else {
-                    ProgressView("Opening photo…")
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .disabled(isSaving)
-            .focusable()
-            .focusEffectDisabled()
-            .onMoveCommand { direction in
-                guard activeTab == 0 else { return }
-                switch direction {
-                case .up: selected = min(Self.controls.count - 1, selected + 1)
-                case .down: selected = max(0, selected - 1)
-                case .left, .right:
-                    let key = Self.controls[selected].1
-                    mutate { $0.adjust[keyPath: key] = min(100, max(-100, $0.adjust[keyPath: key] + (direction == .right ? 1 : -1))) }
-                default: break
-                }
-            }
-            if activeTab != 0 {
-                toolOptions.padding(.vertical, 9)
-                Divider()
-            }
-            HStack(spacing: 6) {
-                ForEach(Self.tools.indices, id: \.self) { index in
-                    let (name, icon) = Self.tools[index]
-                    Button { activeTab = index } label: {
-                        Label(name, systemImage: icon)
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 15).padding(.vertical, 8)
-                            .foregroundStyle(activeTab == index ? mint : .white.opacity(0.75))
-                            .background(activeTab == index ? mint.opacity(0.13) : .clear, in: Capsule())
-                            .contentShape(Capsule())
+            Divider().overlay(.white.opacity(0.1))
+            HStack(spacing: 0) {
+                ZStack {
+                    Color(white: 0.055)
+                    if let previewNSImage {
+                        photo(previewNSImage)
+                    } else if let loadError {
+                        Text(loadError).foregroundStyle(.red)
+                    } else {
+                        ProgressView("Opening photo…")
                     }
-                    .accessibilityAddTraits(activeTab == index ? .isSelected : [])
                 }
-                Button(action: toggleCutout) {
-                    Label(cutoutTask != nil ? "Isolating…" : "Cutout", systemImage: "person.crop.rectangle")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .foregroundStyle(edits.cutout ? mint : .white.opacity(0.75))
-                        .background(edits.cutout ? mint.opacity(0.13) : .clear, in: Capsule())
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .disabled(isSaving)
+                .focusable()
+                .focusEffectDisabled()
+                .onMoveCommand { direction in
+                    guard inspectorTab == .light || inspectorTab == .color || inspectorTab == .effects else { return }
+                    switch direction {
+                    case .up: selected = min(Self.controls.count - 1, selected + 1)
+                    case .down: selected = max(0, selected - 1)
+                    case .left, .right:
+                        let key = Self.controls[selected].1
+                        mutate { $0.adjust[keyPath: key] = min(100, max(-100, $0.adjust[keyPath: key] + (direction == .right ? 1 : -1))) }
+                    default: break
+                    }
                 }
-                .accessibilityAddTraits(edits.cutout ? .isSelected : [])
-                .help("Remove the background on this Mac and save as a transparent PNG")
-                .disabled(sourceImage == nil || cutoutTask != nil || isSaving)
+
+                if showInspector {
+                    Divider().overlay(.white.opacity(0.1))
+                    PhotoRightInspectorPanel(
+                        tab: $inspectorTab,
+                        edits: Binding(get: { edits }, set: { next in pushUndoIfDiscrete(); edits = next }),
+                        selectedBand: $selectedBand,
+                        selectedPointId: $selectedPointId,
+                        selectivePlacementActive: $selectivePlacementActive,
+                        healModeActive: $healModeActive,
+                        healRadius: $healRadius,
+                        sourceImage: sourceImage,
+                        customPresets: customPresets,
+                        histogram: histogram,
+                        originalDimensions: originalSize,
+                        mint: mint,
+                        onCommit: { next in mutate { $0 = next } },
+                        onMutate: mutate,
+                        onAutoTone: applyAutoTone,
+                        onSaveCustomPreset: saveCustomPreset,
+                        onApplyAspect: applyAspect
+                    )
+                }
             }
-            .buttonStyle(.plain).padding(.vertical, 9)
+
+            Divider().overlay(.white.opacity(0.1))
+            bottomToolBar
         }
         .foregroundStyle(.white)
-        .background(Color(white: 0.105))
+        .background(Color(white: 0.09))
         .environment(\.colorScheme, .dark)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.14)))
-        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: activeTab)
+        .clipShape(RoundedRectangle(cornerRadius: vm.isEditorFullscreen ? 0 : 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: vm.isEditorFullscreen ? 0 : 18)
+                .strokeBorder(.white.opacity(0.14))
+        )
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: inspectorTab)
         .onAppear { loadPhoto() }
         .onChange(of: path) { _, _ in loadPhoto() }
         .task(id: viewport.scale > 1 && detailSource != nil ? previewEdits : nil) {
@@ -121,133 +139,190 @@ public struct PhotoEditorView: View {
             detailFrame = (request, NSImage(cgImage: frame, size: NSSize(width: frame.width, height: frame.height)))
         }
         .onChange(of: previewEdits) { _, _ in refreshPreview() }
-        .onChange(of: activeTab) { _, _ in finishGesture() }
+        .onChange(of: inspectorTab) { _, _ in
+            finishGesture()
+            if inspectorTab != .selective {
+                selectivePlacementActive = false
+                healModeActive = false
+            }
+        }
         .onDisappear { loadTask?.cancel(); renderTask?.cancel(); cutoutTask?.cancel() }
         .alert("Photo Studio", isPresented: Binding(get: { saveError != nil }, set: { _ in saveError = nil })) {
             Button("OK") { saveError = nil }
         } message: { Text(saveError ?? "") }
     }
 
+    private func pushUndoIfDiscrete() {
+        if gestureStart == nil { gestureStart = edits }
+    }
+
     private var header: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 10) {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Button { vm.closeSidePanel() } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Color.red.opacity(0.88))
+                }.buttonStyle(.plain).help("Close Photo Studio")
+                Button { vm.orbMiniaturize?() } label: {
+                    Image(systemName: "minus.circle.fill").foregroundStyle(Color.yellow.opacity(0.88))
+                }.buttonStyle(.plain).help("Minimize")
+                Button { vm.orbToggleFullscreen?() } label: {
+                    Image(systemName: vm.isEditorFullscreen ? "arrow.down.right.and.arrow.up.left.circle.fill" : "plus.circle.fill")
+                        .foregroundStyle(Color.green.opacity(0.88))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("f", modifiers: [.control, .command])
+                .help(vm.isEditorFullscreen ? "Exit Fullscreen (⌃⌘F)" : "Fullscreen (⌃⌘F)")
+            }
+
+            HStack(spacing: 8) {
                 Text(fileName).font(.headline).lineLimit(1).truncationMode(.middle)
                 if sourceImage != nil {
                     let out = dimensions(edits)
-                    Text("\(out.width) × \(out.height)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("\(out.width) × \(out.height)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 12)
+                Spacer(minLength: 8)
             }
-            .frame(height: 48)
-            .overlay(EditorDragRegion())
-            Button { zoomStep -= 1 } label: { Image(systemName: "minus.magnifyingglass") }
-                .disabled(viewport.scale <= 1).help("Zoom out")
-            Button { zoomStep += 1 } label: { Image(systemName: "plus.magnifyingglass") }
-                .disabled(viewport.scale >= 8).help("Zoom in · drag to pan")
-            if viewport.scale > 1 {
-                Button { viewport = PhotoViewport() } label: {
-                    Label("Fit · \(Int(viewport.scale * 100))%", systemImage: "arrow.down.right.and.arrow.up.left")
-                        .monospacedDigit().foregroundStyle(mint)
-                }.help("Reset preview zoom")
+            .frame(height: 44)
+            .overlay(EditorDragRegion(onDoubleClick: { vm.orbToggleFullscreen?() }))
+
+            Group {
+                Button { applyAutoTone() } label: {
+                    Label("Auto", systemImage: "wand.and.stars")
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(.white.opacity(0.08), in: Capsule())
+                }.disabled(sourceImage == nil).help("Auto Tone (Lightroom Histogram Balance)")
+
+                Button { copiedEdits = edits } label: {
+                    Image(systemName: "doc.on.doc")
+                }.disabled(edits == .identity).help("Copy Edits")
+
+                if let copied = copiedEdits {
+                    Button { mutate { $0.adjust = copied.adjust } } label: {
+                        Image(systemName: "doc.on.clipboard")
+                    }.help("Paste Tone/Color Adjustments")
+                }
+
+                Button { zoomStep -= 1 } label: { Image(systemName: "minus.magnifyingglass") }
+                    .disabled(viewport.scale <= 1).help("Zoom out")
+                Button { zoomStep += 1 } label: { Image(systemName: "plus.magnifyingglass") }
+                    .disabled(viewport.scale >= 8).help("Zoom in · pinch or drag to pan")
+                if viewport.scale > 1 {
+                    Button { viewport = PhotoViewport() } label: {
+                        Label("\(Int(viewport.scale * 100))%", systemImage: "arrow.down.right.and.arrow.up.left")
+                            .monospacedDigit().foregroundStyle(mint)
+                    }.help("Reset zoom to Fit")
+                }
             }
-            Button { undo() } label: { Image(systemName: "arrow.uturn.backward") }
-                .disabled(undoStack.isEmpty).help("Undo").keyboardShortcut("z")
-            Button { redo() } label: { Image(systemName: "arrow.uturn.forward") }
-                .disabled(redoStack.isEmpty).help("Redo").keyboardShortcut("z", modifiers: [.command, .shift])
+
             Divider().frame(height: 16)
-            Label("Compare", systemImage: "rectangle.split.2x1")
-                .foregroundStyle(comparingOriginal ? mint : .white)
+
+            Group {
+                Button { undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                    .disabled(undoStack.isEmpty).help("Undo").keyboardShortcut("z")
+                Button { redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                    .disabled(redoStack.isEmpty).help("Redo").keyboardShortcut("z", modifiers: [.command, .shift])
+                Button {
+                    mutate { $0 = .identity }
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }.disabled(edits == .identity).help("Reset All Adjustments")
+            }
+
+            Divider().frame(height: 16)
+
+            Button {
+                compareMode = (compareMode == .split ? .off : .split)
+            } label: {
+                Label("Split", systemImage: "rectangle.split.2x1")
+                    .foregroundStyle(compareMode == .split ? mint : .white)
+            }.help("Before/After Split Compare Slider")
+
+            Label("Original", systemImage: "eye")
+                .foregroundStyle(comparingOriginal ? mint : .white.opacity(0.85))
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0).onChanged { _ in comparingOriginal = true }
                     .onEnded { _ in comparingOriginal = false })
-                .help("Hold to see the original")
-            Button("Cancel") { vm.closeSidePanel() }.disabled(isSaving)
-            if edits.cutout {
-                Text("PNG").font(.caption).foregroundStyle(mint)
-            } else if ["jpg", "jpeg", "heic", "webp", "avif"].contains(ImageEngine.ownWritableExt(URL(fileURLWithPath: path))) {
+                .help("Hold to view Original")
+
+            Button { showInspector.toggle() } label: {
+                Image(systemName: "sidebar.right")
+                    .foregroundStyle(showInspector ? mint : .white.opacity(0.75))
+            }.help("Toggle Lightroom/Snapseed Inspector")
+
+            let activeFmt = exportFormat ?? (edits.cutout ? "png" : ImageEngine.ownWritableExt(URL(fileURLWithPath: path)))
+            Menu(activeFmt.uppercased()) {
+                Button("Original (\(ImageEngine.ownWritableExt(URL(fileURLWithPath: path)).uppercased()))") { exportFormat = nil }
+                Divider()
+                ForEach(["jpg", "png", "heic", "webp", "avif"], id: \.self) { fmt in
+                    Button(fmt.uppercased()) { exportFormat = fmt }
+                }
+            }.fixedSize().help("Export format")
+
+            if ["jpg", "jpeg", "heic", "webp", "avif"].contains(activeFmt) {
                 Menu("\(quality)%") {
                     Picker("Export quality", selection: $quality) {
                         ForEach([100, 92, 85, 75, 60, 40], id: \.self) { Text("\($0)%").tag($0) }
                     }
-                }.fixedSize().help("Export quality · lower values usually produce smaller files")
+                }.fixedSize().help("Export quality")
             }
+
             Button(isSaving ? "Saving…" : "Save") { save(closeAfter: true) }
                 .keyboardShortcut("s")
                 .buttonStyle(.borderedProminent).tint(mint).foregroundStyle(.black)
                 .disabled(sourceImage == nil || isSaving || cutoutTask != nil)
         }
         .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
+        .background(Color(white: 0.07))
     }
 
-    @ViewBuilder private var toolOptions: some View {
-        switch activeTab {
-        case 1:
-            ScrollViewReader { reader in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(EditorLooks.all) { look in
-                            Button { mutate { $0.adjust = look.adjust } } label: {
-                                VStack(spacing: 4) {
-                                    LookThumbnail(source: sourceImage, look: look)
-                                        .frame(width: 72, height: 44).clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 7))
-                                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(edits.adjust == look.adjust ? mint : .clear, lineWidth: 2))
-                                    Text(look.label).font(.caption).foregroundStyle(edits.adjust == look.adjust ? mint : .white)
-                                }
-                            }.id(look.id)
-                        }
-                    }.padding(.horizontal, 16)
-                }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .frame(maxWidth: 776)
-                .buttonStyle(.plain)
-                .onChange(of: edits.adjust) { _, value in
-                    if let look = EditorLooks.all.first(where: { $0.adjust == value }) {
-                        reader.scrollTo(look.id, anchor: .center)
+    private var bottomToolBar: some View {
+        HStack(spacing: 6) {
+            ForEach(PhotoInspectorTab.allCases) { tab in
+                let active = inspectorTab == tab && showInspector
+                Button {
+                    if inspectorTab == tab && showInspector {
+                        showInspector = false
+                    } else {
+                        inspectorTab = tab
+                        showInspector = true
                     }
+                } label: {
+                    Label(tab.rawValue, systemImage: tab.icon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .foregroundStyle(active ? mint : .white.opacity(0.75))
+                        .background(active ? mint.opacity(0.14) : .clear, in: Capsule())
+                        .contentShape(Capsule())
                 }
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
-        case 2:
-            HStack(spacing: 14) {
-                Button { mutate { $0 = PhotoEditorEngine.turn($0, clockwise: false) } } label: { Image(systemName: "rotate.left") }.help("Turn left")
-                Button { mutate { $0 = PhotoEditorEngine.turn($0, clockwise: true) } } label: { Image(systemName: "rotate.right") }.help("Turn right")
-                Button { mutate { $0 = PhotoEditorEngine.flip($0, horizontal: true) } } label: { Image(systemName: "arrow.left.and.right") }.help("Flip horizontally")
-                Button { mutate { $0 = PhotoEditorEngine.flip($0, horizontal: false) } } label: { Image(systemName: "arrow.up.and.down") }.help("Flip vertically")
-                Divider().frame(height: 18)
-                Button("1:1") { applyAspect(1) }
-                Button("4:5") { applyAspect(0.8) }
-                Button("3:2") { applyAspect(1.5) }
-                Button("16:9") { applyAspect(16.0 / 9) }
-                Button("Reset Crop") { mutate { $0.crop = nil } }.foregroundStyle(mint)
+            Divider().frame(height: 16).padding(.horizontal, 4)
+            Button(action: toggleCutout) {
+                Label(cutoutTask != nil ? "Isolating…" : "Cutout", systemImage: "person.crop.rectangle")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .foregroundStyle(edits.cutout ? mint : .white.opacity(0.75))
+                    .background(edits.cutout ? mint.opacity(0.14) : .clear, in: Capsule())
             }
-            .buttonStyle(.plain).padding(.vertical, 5)
-        case 3:
-            HStack(spacing: 12) {
-                ForEach([100, 75, 50, 25], id: \.self) { percent in
-                    Button("\(percent)%") { mutate { $0.scale = Double(percent) / 100 } }
-                        .foregroundStyle(Int((edits.scale * 100).rounded()) == percent ? mint : .white)
-                }
-                Divider().frame(height: 18)
-                ForEach([3840, 1920, 1280, 1080], id: \.self) { edge in
-                    Button("\(edge)px") {
-                        var unscaled = edits
-                        unscaled.scale = 1
-                        let size = dimensions(unscaled)
-                        mutate { $0.scale = min(1, Double(edge) / Double(max(size.width, size.height))) }
-                    }
-                }
-            }
-            .buttonStyle(.plain).padding(.vertical, 5)
-        default: EmptyView()
+            .accessibilityAddTraits(edits.cutout ? .isSelected : [])
+            .help("Remove background and save transparent PNG")
+            .disabled(sourceImage == nil || cutoutTask != nil || isSaving)
         }
+        .buttonStyle(.plain).padding(.vertical, 7).padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .background(Color(white: 0.075))
     }
 
     private static let controls: [(String, WritableKeyPath<EditorAdjust, Double>)] = [
-        ("Brightness", \.brightness), ("Contrast", \.contrast), ("Saturation", \.saturation),
-        ("Warmth", \.warmth), ("Exposure", \.exposure), ("Highlights", \.highlights),
-        ("Shadows", \.shadows), ("Vibrance", \.vibrance),
-        ("Tint", \.tint), ("Sharpness", \.sharpness), ("Vignette", \.vignette)
+        ("Exposure", \.exposure), ("Contrast", \.contrast), ("Highlights", \.highlights),
+        ("Shadows", \.shadows), ("Whites", \.whites), ("Blacks", \.blacks),
+        ("Ambiance", \.ambiance), ("Texture", \.texture), ("Clarity", \.clarity),
+        ("Dehaze", \.dehaze), ("Saturation", \.saturation), ("Vibrance", \.vibrance),
+        ("Warmth", \.warmth), ("Tint", \.tint), ("Brightness", \.brightness),
+        ("Sharpness", \.sharpness), ("Vignette", \.vignette), ("Grain", \.grain)
     ]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selected = 0
@@ -299,9 +374,8 @@ public struct PhotoEditorView: View {
     private func tune(dx: CGFloat, dy: CGFloat, width: CGFloat) {
         guard !comparingOriginal, dx != 0 || dy != 0 else { return }
         if gestureStart == nil { gestureStart = edits }
-        switch activeTab {
-        case 0:
-            // Accumulate a short change of direction so trackpad jitter cannot change tools.
+        switch inspectorTab {
+        case .light, .color, .effects, .selective:
             if abs(dy) > abs(dx) * 1.35 {
                 axisTravel.width = 0
                 axisTravel.height += dy
@@ -323,18 +397,19 @@ public struct PhotoEditorView: View {
                 axisTravel.width = 0
                 edits.adjust[keyPath: key] = max(-100, min(100, edits.adjust[keyPath: key] + change))
             }
-        case 1:
+        case .presets:
             browseTravel += abs(dx) >= abs(dy) ? dx : -dy
             let step = Int(browseTravel / 46)
             if step != 0 {
                 browseTravel -= CGFloat(step * 46)
-                let looks = EditorLooks.all
+                let looks = customPresets + EditorLooks.all
                 let current = looks.firstIndex { $0.adjust == edits.adjust } ?? 0
                 edits.adjust = looks[min(looks.count - 1, max(0, current + step))].adjust
             }
-        case 3:
+        case .resize:
             edits.scale = max(0.01, min(1, edits.scale + dx / max(240, min(width, 720))))
-        default: break
+        case .geometry:
+            break
         }
     }
 
@@ -352,9 +427,9 @@ public struct PhotoEditorView: View {
     }
 
     private func magnify(_ delta: CGFloat) {
-        guard activeTab == 2 || activeTab == 3 else { return }
+        guard inspectorTab == .geometry || inspectorTab == .resize else { return }
         if gestureStart == nil { gestureStart = edits }
-        if activeTab == 3 {
+        if inspectorTab == .resize {
             edits.scale = min(1, max(0.01, edits.scale * (1 + delta)))
         } else {
             let crop = (edits.crop ?? .full).scaled(by: 1 / max(0.1, 1 + delta))
@@ -363,7 +438,7 @@ public struct PhotoEditorView: View {
     }
 
     private func turn(_ degrees: CGFloat) {
-        guard activeTab == 2 else { return }
+        guard inspectorTab == .geometry else { return }
         if gestureStart == nil { gestureStart = edits }
         rotationTravel += degrees
         if abs(rotationTravel) >= 55 {
@@ -372,25 +447,68 @@ public struct PhotoEditorView: View {
         }
     }
 
+    private func handleCanvasTap(_ point: CGPoint, in size: CGSize) {
+        guard size.width > 0, size.height > 0, inspectorTab == .selective else { return }
+        let nx = Double(max(0, min(1, point.x / size.width)))
+        let ny = Double(max(0, min(1, point.y / size.height)))
+        if healModeActive {
+            let srcX = nx + 0.06 <= 0.96 ? nx + 0.06 : max(0.04, nx - 0.06)
+            let spot = HealSpot(x: nx, y: ny, sourceX: srcX, sourceY: ny, radius: healRadius / 100.0)
+            mutate { $0.healSpots.append(spot) }
+        } else if selectivePlacementActive {
+            let pt = SelectiveControlPoint(name: "Pin \(edits.selectivePoints.count + 1)", x: nx, y: ny, brightness: 12, contrast: 14, saturation: 12, structure: 18)
+            mutate { $0.selectivePoints.append(pt) }
+            selectedPointId = pt.id
+            selectivePlacementActive = false
+        } else {
+            // Select nearest control point if clicked close to one
+            for pt in edits.selectivePoints {
+                if hypot(pt.x - nx, pt.y - ny) < 0.06 {
+                    selectedPointId = pt.id
+                    return
+                }
+            }
+        }
+    }
+
     private func photo(_ image: NSImage) -> some View {
         GeometryReader { proxy in
             let scale = min(proxy.size.width / image.size.width, proxy.size.height / image.size.height)
             let fitted = CGSize(width: image.size.width * scale, height: image.size.height * scale)
             let size = CGSize(width: fitted.width * viewport.scale, height: fitted.height * viewport.scale)
+            let displayed = (detailFrame?.0 == previewEdits ? detailFrame?.1 : nil) ?? image
+
             ZStack {
-                Image(nsImage: detailFrame?.0 == previewEdits ? (detailFrame?.1 ?? image) : image).resizable().interpolation(.high)
-                if activeTab == 2 && !comparingOriginal { cropOverlay(size) }
+                Image(nsImage: displayed).resizable().interpolation(.high)
+
+                // Split-screen Before/After compare overlay
+                if compareMode == .split && !comparingOriginal, let orig = originalNSImage {
+                    Image(nsImage: orig).resizable().interpolation(.high)
+                        .mask(alignment: .leading) {
+                            Rectangle().frame(width: size.width * splitRatio)
+                        }
+                    SplitDividerOverlay(ratio: $splitRatio, size: size, mint: mint)
+                }
+
+                if inspectorTab == .geometry && !comparingOriginal { cropOverlay(size) }
+
+                // Selective Control Point & Heal overlays
+                if inspectorTab == .selective && !comparingOriginal {
+                    selectiveAndHealOverlay(size)
+                }
+
                 TuneScrollView(
                     change: { dx, dy in tune(dx: dx, dy: dy, width: fitted.width) },
                     crop: { start, point in
-                        guard activeTab == 2 else { return }
+                        guard inspectorTab == .geometry else { return }
                         if gestureStart == nil { gestureStart = edits }
                         let crop = gestureStart?.crop ?? .full
                         let changed = crop.dragged(from: start, to: point, in: size)
                         edits.crop = changed == .full ? nil : changed
                     },
+                    tap: { pt in handleCanvasTap(pt, in: size) },
                     magnify: { delta, point, option in
-                        if activeTab < 2 || option {
+                        if (inspectorTab != .geometry && inspectorTab != .resize) || option {
                             viewport.zoom(by: 1 + delta, at: point, fitted: fitted, canvas: proxy.size)
                         } else { magnify(delta) }
                     },
@@ -401,14 +519,17 @@ public struct PhotoEditorView: View {
                     },
                     turn: turn,
                     reset: {
-                        if activeTab == 0 { mutate { $0.adjust[keyPath: Self.controls[selected].1] = 0 } }
+                        if inspectorTab == .light || inspectorTab == .color || inspectorTab == .effects {
+                            mutate { $0.adjust[keyPath: Self.controls[selected].1] = 0 }
+                        }
                     },
-                    end: finishGesture)
+                    end: finishGesture
+                )
             }
             .frame(width: size.width, height: size.height)
             .position(x: proxy.size.width / 2 + viewport.offset.width, y: proxy.size.height / 2 + viewport.offset.height)
             .onChange(of: zoomStep) { old, next in
-                viewport.zoom(by: next > old ? 1.5 : 1 / 1.5, at: CGPoint(x: size.width/2, y: size.height/2),
+                viewport.zoom(by: next > old ? 1.5 : 1 / 1.5, at: CGPoint(x: size.width / 2, y: size.height / 2),
                               fitted: fitted, canvas: proxy.size)
             }
             .onChange(of: fitted) { _, fit in viewport.pan(by: .zero, fitted: fit, canvas: proxy.size) }
@@ -416,19 +537,68 @@ public struct PhotoEditorView: View {
                 Group {
                     if comparingOriginal {
                         Text("Original").studioBadge()
-                    } else if activeTab == 0 {
+                    } else if compareMode == .split {
+                        Text("Before  |  After").studioBadge()
+                    } else if healModeActive {
+                        Text("Click blemish to heal").studioBadge()
+                    } else if selectivePlacementActive {
+                        Text("Tap anywhere to drop Selective Control Point").studioBadge()
+                    } else if inspectorTab == .light || inspectorTab == .effects {
                         adjustmentHUD
-                    } else if activeTab == 1 {
-                        Text(EditorLooks.all.first { $0.adjust == edits.adjust }?.label ?? "Custom").studioBadge()
-                    } else if activeTab == 3 {
-                        let size = dimensions(edits)
-                        Text("\(Int((edits.scale * 100).rounded()))%   ·   \(size.width) × \(size.height)").studioBadge()
+                    } else if inspectorTab == .presets {
+                        Text((customPresets + EditorLooks.all).first { $0.adjust == edits.adjust }?.label ?? "Custom Look").studioBadge()
+                    } else if inspectorTab == .resize {
+                        let out = dimensions(edits)
+                        Text("\(Int((edits.scale * 100).rounded()))%   ·   \(out.width) × \(out.height)").studioBadge()
                     }
                 }
                 .padding(.bottom, 18).allowsHitTesting(false)
             }
         }
-        .padding(activeTab == 2 ? 10 : 0)
+        .padding(inspectorTab == .geometry ? 10 : 0)
+    }
+
+    private func selectiveAndHealOverlay(_ size: CGSize) -> some View {
+        ZStack {
+            ForEach(Array(edits.selectivePoints.enumerated()), id: \.element.id) { idx, pt in
+                let isSel = selectedPointId == pt.id
+                let cx = pt.x * size.width
+                let cy = pt.y * size.height
+                let ringDiameter = max(28, pt.radius * max(size.width, size.height) * 0.45)
+                ZStack {
+                    Circle()
+                        .strokeBorder((isSel ? mint : Color.white).opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                        .frame(width: ringDiameter, height: ringDiameter)
+                    Text("\(idx + 1)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(isSel ? .black : .white)
+                        .frame(width: 22, height: 22)
+                        .background(isSel ? mint : Color.black.opacity(0.72), in: Circle())
+                        .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
+                }
+                .position(x: cx, y: cy)
+                .gesture(
+                    DragGesture(minimumDistance: 1)
+                        .onChanged { val in
+                            selectedPointId = pt.id
+                            if gestureStart == nil { gestureStart = edits }
+                            if let i = edits.selectivePoints.firstIndex(where: { $0.id == pt.id }) {
+                                edits.selectivePoints[i].x = max(0, min(1, Double(val.location.x / max(size.width, 1))))
+                                edits.selectivePoints[i].y = max(0, min(1, Double(val.location.y / max(size.height, 1))))
+                            }
+                        }
+                        .onEnded { _ in finishGesture() }
+                )
+            }
+            ForEach(edits.healSpots) { spot in
+                let rad = max(8, spot.radius * min(size.width, size.height))
+                Circle()
+                    .strokeBorder(Color.yellow.opacity(0.85), lineWidth: 1.5)
+                    .frame(width: rad * 2, height: rad * 2)
+                    .position(x: spot.x * size.width, y: spot.y * size.height)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private func cropOverlay(_ size: CGSize) -> some View {
@@ -459,6 +629,18 @@ public struct PhotoEditorView: View {
 
     private func dimensions(_ value: EditorEdits) -> (width: Int, height: Int) {
         PhotoEditorEngine.outputSize(originalWidth: Int(originalSize.width), originalHeight: Int(originalSize.height), edits: value)
+    }
+
+    private func applyAutoTone() {
+        guard let src = sourceImage else { return }
+        let auto = PhotoEditorEngine.autoTone(for: src, preservingGeometryFrom: edits.adjust)
+        mutate { $0.adjust = auto }
+    }
+
+    private func saveCustomPreset(_ name: String) {
+        let look = EditorLook(id: "custom-\(UUID().uuidString)", label: name, adjust: edits.adjust)
+        customPresets.insert(look, at: 0)
+        EditorLooks.saveCustomPresets(customPresets)
     }
 
     private func applyAspect(_ ratio: Double) {
@@ -521,14 +703,17 @@ public struct PhotoEditorView: View {
         cutoutTask = nil
         foreground = nil
         quality = 92
+        exportFormat = nil
         loadTask?.cancel()
         renderTask?.cancel()
         renderTask = nil
-        activeTab = 0
+        inspectorTab = .light
         sourceImage = nil
         detailSource = nil
         detailFrame = nil
         previewNSImage = nil
+        originalNSImage = nil
+        histogram = .empty
         edits = .identity
         undoStack = []
         redoStack = []
@@ -536,18 +721,25 @@ public struct PhotoEditorView: View {
         selected = 0
         viewport = PhotoViewport()
         gestureStart = nil
+        selectedPointId = nil
+        selectivePlacementActive = false
+        healModeActive = false
         let url = URL(fileURLWithPath: path)
         loadTask = Task { @MainActor in
             do {
-                let (size, preview, detail) = try await Task.detached(priority: .userInitiated) {
+                let (size, preview, detail, origHist) = try await Task.detached(priority: .userInitiated) {
                     let full = try ImageEngine.decodeCGImage(at: url)
                     let detail = max(full.width, full.height) > 1600 ? ImageEngine.resize(full, rule: .maxEdge(4096)) : nil
-                    return (CGSize(width: full.width, height: full.height), ImageEngine.resize(full, rule: .maxEdge(1600)), detail)
+                    let prev = ImageEngine.resize(full, rule: .maxEdge(1600))
+                    let hist = PhotoEditorEngine.histogram(for: prev)
+                    return (CGSize(width: full.width, height: full.height), prev, detail, hist)
                 }.value
                 guard !Task.isCancelled else { return }
                 originalSize = size
                 sourceImage = preview
                 detailSource = detail
+                originalNSImage = NSImage(cgImage: preview, size: NSSize(width: preview.width, height: preview.height))
+                histogram = origHist
                 refreshPreview()
             } catch {
                 if !Task.isCancelled { loadError = error.localizedDescription }
@@ -558,21 +750,23 @@ public struct PhotoEditorView: View {
     private var previewEdits: EditorEdits {
         if comparingOriginal { return .identity }
         var value = edits
-        if activeTab == 2 { value.crop = nil }
+        if inspectorTab == .geometry { value.crop = nil }
         value.scale = 1
         return value
     }
 
     private func refreshPreview() {
-        // Keep presenting finished frames while coalescing input to the latest edits.
         guard let src = sourceImage, renderTask == nil else { return }
         renderTask = Task { @MainActor in
             while !Task.isCancelled {
                 let value = previewEdits
                 let input = value.cutout ? (foreground?.preview ?? src) : src
-                guard let rendered = await previewRenderer.render(input, edits: value),
+                guard let pair = await previewRenderer.render(input, edits: value),
                       !Task.isCancelled else { return }
-                previewNSImage = NSImage(cgImage: rendered, size: NSSize(width: rendered.width, height: rendered.height))
+                previewNSImage = NSImage(cgImage: pair.rendered, size: NSSize(width: pair.rendered.width, height: pair.rendered.height))
+                originalNSImage = NSImage(cgImage: pair.base, size: NSSize(width: pair.base.width, height: pair.base.height))
+                let hist = await Task.detached(priority: .utility) { PhotoEditorEngine.histogram(for: pair.rendered) }.value
+                if !Task.isCancelled { histogram = hist }
                 if previewEdits == value { break }
             }
             renderTask = nil
@@ -585,12 +779,13 @@ public struct PhotoEditorView: View {
         let url = URL(fileURLWithPath: path)
         let currentEdits = edits
         let exportQuality = quality
+        let fmt = exportFormat
         let subject = edits.cutout ? foreground?.full : nil
         let outDir = toDownloads ? AppPaths.downloadsDir : nil
         let oxi = vm.moduleManager.binaryPath(for: .oxipngOptimizer)
         Task.detached {
             do {
-                let saved = try PhotoEditorEngine.saveEdited(input: url, edits: currentEdits, outDir: outDir, quality: exportQuality, oxipngPath: oxi, foreground: subject)
+                let saved = try PhotoEditorEngine.saveEdited(input: url, edits: currentEdits, outDir: outDir, quality: exportQuality, oxipngPath: oxi, foreground: subject, format: fmt)
                 await MainActor.run {
                     vm.historyStore.record([saved.path])
                     vm.onRefreshMenu?()
@@ -609,6 +804,35 @@ public struct PhotoEditorView: View {
     }
 }
 
+private struct SplitDividerOverlay: View {
+    @Binding var ratio: CGFloat
+    let size: CGSize
+    let mint: Color
+
+    var body: some View {
+        let x = size.width * ratio
+        ZStack {
+            Rectangle().fill(.white.opacity(0.9)).frame(width: 2, height: size.height)
+            Circle()
+                .fill(mint)
+                .frame(width: 26, height: 26)
+                .overlay(
+                    Image(systemName: "arrow.left.and.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.black)
+                )
+                .shadow(radius: 4)
+        }
+        .position(x: x, y: size.height / 2)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { val in
+                    ratio = max(0.05, min(0.95, val.location.x / max(size.width, 1)))
+                }
+        )
+    }
+}
+
 private extension Text {
     func studioBadge() -> some View {
         font(.system(size: 13, weight: .semibold)).monospacedDigit()
@@ -618,42 +842,32 @@ private extension Text {
 }
 
 struct EditorDragRegion: NSViewRepresentable {
+    var onDoubleClick: (() -> Void)? = nil
     final class Handle: NSView {
+        var onDoubleClick: (() -> Void)?
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2, let onDoubleClick {
+                onDoubleClick()
+                return
+            }
+            window?.performDrag(with: event)
+        }
     }
-    func makeNSView(context: Context) -> Handle { Handle() }
-    func updateNSView(_ view: Handle, context: Context) {}
-}
-
-private struct LookThumbnail: View {
-    let source: CGImage?
-    let look: EditorLook
-    @State private var thumbnail: CGImage?
-
-    var body: some View {
-        Color(white: 0.16)
-            .overlay {
-                if let thumbnail {
-                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
-                }
-            }
-            .task {
-                guard let source else { return }
-                let adjustment = look.adjust
-                let result = await Task.detached(priority: .utility) {
-                    var edits = EditorEdits.identity
-                    edits.adjust = adjustment
-                    return PhotoEditorEngine.render(ImageEngine.resize(source, rule: .maxEdge(180)), edits: edits)
-                }.value
-                if !Task.isCancelled { thumbnail = result }
-            }
+    func makeNSView(context: Context) -> Handle {
+        let handle = Handle()
+        handle.onDoubleClick = onDoubleClick
+        return handle
+    }
+    func updateNSView(_ view: Handle, context: Context) {
+        view.onDoubleClick = onDoubleClick
     }
 }
 
 private struct TuneScrollView: NSViewRepresentable {
     var change: (CGFloat, CGFloat) -> Void
     var crop: (CGPoint, CGPoint) -> Void
+    var tap: (CGPoint) -> Void
     var magnify: (CGFloat, CGPoint, Bool) -> Void
     var pan: (CGSize) -> Bool
     var turn: (CGFloat) -> Void
@@ -663,6 +877,7 @@ private struct TuneScrollView: NSViewRepresentable {
     final class Surface: NSView {
         var input: TuneScrollView?
         private var start = CGPoint.zero
+        private var didDrag = false
         private var wheelEnd: DispatchWorkItem?
         override var isFlipped: Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
@@ -670,22 +885,29 @@ private struct TuneScrollView: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             wheelEnd?.cancel()
             input?.end()
+            didDrag = false
             start = convert(event.locationInWindow, from: nil)
             if event.clickCount == 2 { input?.reset() }
         }
         override func mouseDragged(with event: NSEvent) {
+            didDrag = true
             if !event.modifierFlags.contains(.shift),
                input?.pan(CGSize(width: event.deltaX, height: event.deltaY)) == true { return }
             input?.change(event.deltaX, event.deltaY)
             input?.crop(start, convert(event.locationInWindow, from: nil))
         }
-        override func mouseUp(with event: NSEvent) { input?.end() }
+        override func mouseUp(with event: NSEvent) {
+            let endPt = convert(event.locationInWindow, from: nil)
+            if !didDrag && hypot(endPt.x - start.x, endPt.y - start.y) < 4 {
+                input?.tap(endPt)
+            }
+            input?.end()
+        }
         private var pinchMonitor: Any?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let pinchMonitor { NSEvent.removeMonitor(pinchMonitor); self.pinchMonitor = nil }
             guard window != nil else { return }
-            // SwiftUI's hosting view can become the gesture responder instead of this surface.
             pinchMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
                 guard let self, let window = self.window, event.window === window,
                       !self.isHiddenOrHasHiddenAncestor else { return event }
@@ -730,10 +952,12 @@ private actor PhotoPreviewRenderer {
     private var geometry: EditorEdits?
     private var base: CGImage?
 
-    func render(_ source: CGImage, edits: EditorEdits) -> CGImage? {
+    func render(_ source: CGImage, edits: EditorEdits) -> (rendered: CGImage, base: CGImage)? {
         guard !Task.isCancelled else { return nil }
         var transform = edits
         transform.adjust = .none
+        transform.selectivePoints = []
+        transform.healSpots = []
         if input !== source || geometry != transform {
             input = source
             geometry = transform
@@ -742,7 +966,9 @@ private actor PhotoPreviewRenderer {
         guard let base else { return nil }
         var color = EditorEdits.identity
         color.adjust = edits.adjust
-        return PhotoEditorEngine.render(base, edits: color)
+        color.selectivePoints = edits.selectivePoints
+        color.healSpots = edits.healSpots
+        return (PhotoEditorEngine.render(base, edits: color), base)
     }
 }
 

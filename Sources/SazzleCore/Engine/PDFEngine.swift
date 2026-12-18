@@ -511,6 +511,24 @@ public enum PDFEngine {
         guard let doc = PDFDocument(data: data), !doc.isLocked else {
             throw NSError(domain: "PDFEngine", code: 23, userInfo: [NSLocalizedDescriptionKey: "Cannot compress locked or invalid PDF"])
         }
+        // Tier 1: Vector-preserving image optimization + lossless stream repacking
+        var vectorCandidate: Data?
+        let writeOpts: [PDFDocumentWriteOption: Any] = [
+            .saveImagesAsJPEGOption: true,
+            .optimizeImagesForScreenOption: dpi <= 150
+        ]
+        if let rawOpt = doc.dataRepresentation(options: writeOpts) {
+            let repacked = PDFCompact.repack(rawOpt)
+            vectorCandidate = (repacked != nil && repacked!.count < rawOpt.count) ? repacked : rawOpt
+        } else if let plain = doc.dataRepresentation() {
+            vectorCandidate = PDFCompact.repack(plain) ?? plain
+        }
+        if dpi >= 180, let vec = vectorCandidate, vec.count < Int(Double(data.count) * 0.92),
+           let check = PDFDocument(data: vec), check.pageCount == doc.pageCount {
+            return vec
+        }
+
+        // Tier 2: Re-render dense/scanned pages at target DPI + JPEG quality, preserving selectable text layer
         let out = NSMutableData()
         guard let consumer = CGDataConsumer(data: out) else {
             throw NSError(domain: "PDFEngine", code: 24, userInfo: [NSLocalizedDescriptionKey: "PDF compression consumer failed"])
@@ -529,10 +547,36 @@ public enum PDFEngine {
                let jpgCG = CGImageSourceCreateImageAtIndex(src, 0, nil) {
                 ctx.draw(jpgCG, in: box)
             }
+            if page.numberOfCharacters > 0, let fullStr = page.string as NSString? {
+                ctx.saveGState()
+                ctx.setTextDrawingMode(.invisible)
+                var lineStart = 0
+                for end in 0...fullStr.length where end == fullStr.length || fullStr.character(at: end) == 10 {
+                    if end > lineStart {
+                        let rng = NSRange(location: lineStart, length: end - lineStart)
+                        let lineText = fullStr.substring(with: rng).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !lineText.isEmpty, let sel = page.selection(for: rng) {
+                            let lineBox = sel.bounds(for: page)
+                            if lineBox.width > 1 && lineBox.height > 1 {
+                                drawInvisibleOCRString(lineText, in: lineBox, context: ctx)
+                            }
+                        }
+                    }
+                    lineStart = end + 1
+                }
+                ctx.restoreGState()
+            }
             ctx.endPage()
         }
         ctx.closePDF()
-        return out as Data
+        let rasterRaw = out as Data
+        let rasterRepacked = PDFCompact.repack(rasterRaw)
+        let rasterCandidate = (rasterRepacked != nil && rasterRepacked!.count < rasterRaw.count) ? rasterRepacked! : rasterRaw
+
+        if let vec = vectorCandidate, let check = PDFDocument(data: vec), check.pageCount == doc.pageCount {
+            if vec.count <= rasterCandidate.count { return vec }
+        }
+        return rasterCandidate
     }
 
     public static func renderPage(_ page: PDFPage, dpi: CGFloat) -> CGImage {

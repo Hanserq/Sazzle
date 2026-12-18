@@ -176,6 +176,57 @@ struct SazzleVerifyRunner {
             try check(rendered.width == 150 && rendered.height == 300, "cropped output matches dimensions")
         }
 
+        await runTest("Lightroom & Snapseed Photo Studio (LUT HSL, curves, selective points, heal, histogram, auto tone)") {
+            // Create a vivid 120x80 sky+skin+shadow gradient test photo
+            var rgba = [UInt8](repeating: 255, count: 120 * 80 * 4)
+            for y in 0..<80 {
+                for x in 0..<120 {
+                    let i = (y * 120 + x) * 4
+                    rgba[i]     = UInt8(min(255, 30 + x * 2))
+                    rgba[i + 1] = UInt8(min(255, 40 + y * 2))
+                    rgba[i + 2] = y < 40 ? 220 : 65
+                    rgba[i + 3] = 255
+                }
+            }
+            let src = ImageEngine.makeCGImage(rgba: rgba, width: 120, height: 80)!
+            let hist = PhotoEditorEngine.histogram(for: src)
+            try check(hist.red.count == 64 && hist.luma.count == 64, "histogram has 64 bins")
+            let auto = PhotoEditorEngine.autoTone(for: src)
+            var edits = EditorEdits.identity
+            edits.adjust = auto
+            edits.adjust.whites = 12
+            edits.adjust.blacks = -8
+            edits.adjust.texture = 25
+            edits.adjust.clarity = 30
+            edits.adjust.ambiance = 28
+            edits.adjust.dehaze = 18
+            edits.adjust.fade = 10
+            edits.adjust.noiseReduction = 15
+            edits.adjust.grain = 12
+            edits.adjust.shadowHue = 200
+            edits.adjust.shadowSat = 25
+            edits.adjust.highlightHue = 40
+            edits.adjust.highlightSat = 25
+            edits.adjust.curve = ToneCurveAdjust(blacks: 5, shadows: 8, midtones: 10, highlights: -6, whites: 4)
+            edits.adjust.hsl.saturation[HSLBand.blue.rawValue] = -40
+            edits.adjust.hsl.hue[HSLBand.orange.rawValue] = 25
+            edits.straighten = 3.5
+            edits.perspectiveV = 6.0
+            edits.selectivePoints = [SelectiveControlPoint(x: 0.5, y: 0.3, radius: 0.35, brightness: 20, contrast: 15, saturation: 20, structure: 25)]
+            edits.healSpots = [HealSpot(x: 0.5, y: 0.5, sourceX: 0.6, sourceY: 0.5, radius: 0.05)]
+
+            let proOut = PhotoEditorEngine.render(src, edits: edits)
+            try check(proOut.width == 120 && proOut.height == 80, "Lightroom/Snapseed full pipeline renders clean dimensions")
+            let presetDir = dir.appendingPathComponent("presets")
+            let custom = EditorLook(id: "pro-test", label: "Pro Test", adjust: edits.adjust)
+            EditorLooks.saveCustomPresets([custom], in: presetDir)
+            try check(EditorLooks.loadCustomPresets(in: presetDir).first?.label == "Pro Test", "custom presets persist")
+            let srcURL = dir.appendingPathComponent("pro.png")
+            try ImageEngine.encodeData(src, format: "png", quality: 100).data.write(to: srcURL)
+            let exported = try PhotoEditorEngine.saveEdited(input: srcURL, edits: edits, outDir: dir, quality: 88, format: "jpg")
+            try check(exported.pathExtension == "jpg" && FileManager.default.fileExists(atPath: exported.path), "format override exports jpg")
+        }
+
         await runTest("PDF Studio vector paragraph editing, reflow and undo") {
             try await MainActor.run {
                 let ink = ImageEngine.makeCGImage(rgba: [255,255,255,255, 0,0,0,255, 0,0,0,0], width: 3, height: 1)!
@@ -198,7 +249,13 @@ struct SazzleVerifyRunner {
                 let studio = try PDFStudio(source: url)
                 let page = studio.document.page(at: 0)!
                 guard let block = try studio.paragraph(on: page, at: CGPoint(x: 98, y: 103)) else { throw CocoaError(.fileReadUnknown) }
-                try check(block.text.string == "Hello world neighbor second line", "paragraph includes both lines: \(block.text.string)")
+                try check(block.text.string == "Hello world neighbor\nsecond line", "paragraph includes both lines: \(block.text.string)")
+                let area = CGRect(x: 42, y: 75, width: 170, height: 44)
+                try studio.moveRegion(area, on: page, to: area.offsetBy(dx: 80, dy: 50), textOnly: true)
+                let moved = studio.document.page(at: 0)!
+                let hits = studio.document.findString("world", withOptions: [])
+                try check(hits.count == 1 && hits[0].bounds(for: moved).minY > 135, "move searchable paragraph once")
+                studio.undo()
                 let edited = NSMutableAttributedString(attributedString: block.text)
                 edited.replaceCharacters(in: NSRange(location: 6, length: 5), with: "Earth and our lovely")
                 try studio.replace(block, with: edited)
@@ -216,6 +273,140 @@ struct SazzleVerifyRunner {
                 try check(label.text.string == "Submitted to" && font?.pointSize == 13 && font?.fontName == "Helvetica-Bold", "full label with original weight and size")
                 try check(!hasImages && output.contains("Submitted to") && output.contains("second"), "vector page and neighboring label survive: \(output)")
                 try check(output.contains("Earth") && !output.contains("world") && output.contains("neighbor") && output.contains("Hello"), "searchable replacement: \\(output)")
+                let long = NSAttributedString(string: String(repeating: "More\n", count: 34) + "Last",
+                                              attributes: label.text.attributes(at: 0, effectiveRange: nil))
+                try studio.replace(label, with: long)
+                let flowed = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                try check(flowed.pageCount >= 3 && flowed.page(at: flowed.pageCount - 1)?.string?.contains("Earth") == true &&
+                          flowed.string?.contains("Last") == true, "continuations preserve following text")
+                studio.undo()
+                try check(studio.document.pageCount == 1, "undo all continuation pages")
+                studio.redo()
+                try check(studio.document.pageCount == flowed.pageCount, "redo reflow")
+            }
+        }
+        await runTest("Cover captions preserve breaks and push the following line down") {
+            try await MainActor.run {
+                let url = dir.appendingPathComponent("cover.pdf")
+                var box = CGRect(x: 0, y: 0, width: 440, height: 320)
+                let context = CGContext(url as CFURL, mediaBox: &box, nil)!
+                context.beginPDFPage(nil)
+                let captions = ["Rakhib Khan", "B.Tech CSE – 5th Semester", "Rayat Bahra University (Sunstone)"]
+                for (index, caption) in captions.enumerated() {
+                    context.textPosition = CGPoint(x: 24, y: 270 - index * 22)
+                    let font = NSFont(name: index == 0 ? "Helvetica-Bold" : "Helvetica", size: 16)!
+                    CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: caption, attributes: [.font: font])), context)
+                }
+                context.endPDFPage()
+                context.closePDF()
+                let studio = try PDFStudio(source: url)
+                let page = studio.document.page(at: 0)!
+                for y in [252, 230] {
+                    let block = try studio.paragraph(on: page, at: CGPoint(x: 55, y: y))
+                    try check(block?.text.string == captions.dropFirst().joined(separator: "\n"), "both clicks preserve cover layout")
+                }
+                guard let heading = try studio.paragraph(on: page, at: CGPoint(x: 55, y: 274)) else { throw CocoaError(.fileReadUnknown) }
+                let text = NSAttributedString(string: "Rakhib Khan\nStudent", attributes: heading.text.attributes(at: 0, effectiveRange: nil))
+                try studio.replace(heading, with: text)
+                let saved = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                let hits = saved.findString("Rayat", withOptions: [])
+                try check(hits.count == 1 && hits[0].bounds(for: saved.page(at: 0)!).midY < 220, "university moves down once")
+            }
+        }
+        await runTest("PDF Studio index, table cells, repeated edits and markup") {
+            try await MainActor.run {
+                let url = dir.appendingPathComponent("table.pdf")
+                var box = CGRect(x: 0, y: 0, width: 430, height: 400)
+                let context = CGContext(url as CFURL, mediaBox: &box, nil)!
+                context.beginPDFPage(nil)
+                func label(_ text: String, _ x: CGFloat, _ y: CGFloat, bold: Bool = false) {
+                    context.textPosition = CGPoint(x: x, y: y)
+                    let font = NSFont(name: bold ? "Helvetica-Bold" : "Helvetica", size: bold ? 15 : 8)!
+                    CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font])), context)
+                }
+                label("INDEX", 24, 353, bold: true)
+                for x: CGFloat in [20, 54, 300, 370, 405] {
+                    context.move(to: CGPoint(x: x, y: 86))
+                    context.addLine(to: CGPoint(x: x, y: 306))
+                    context.strokePath()
+                }
+                for i in 0...10 {
+                    let y = CGFloat(306 - i * 22)
+                    context.move(to: CGPoint(x: 20, y: y))
+                    context.addLine(to: CGPoint(x: 405, y: y))
+                    context.strokePath()
+                    if i == 10 { break }
+                    label(String(i + 1), 24, y - 14)
+                    label("Network Topologies", 58, y - 14)
+                    label("02/09/2026", 304, y - 14)
+                }
+                context.endPDFPage()
+                context.closePDF()
+                let studio = try PDFStudio(source: url)
+                let doc = studio.document
+                for (x, y, old, new) in [(32, 359, "INDEX", "CONTENTS"), (65, 295, "Network Topologies", "Local Area Networks"),
+                                          (307, 295, "02/09/2026", "15/09/2026"), (26, 295, "1", "15")] {
+                    guard let page = doc.page(at: 0), let block = try studio.paragraph(on: page, at: CGPoint(x: x, y: y)) else {
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    try check(block.text.string == old, "only selected cell is edited: \(block.text.string)")
+                    try studio.replace(block, with: NSAttributedString(string: new, attributes: block.text.attributes(at: 0, effectiveRange: nil)))
+                }
+                for (word, kind) in [("CONTENTS", PDFAnnotationSubtype.highlight), ("Local", .underline), ("Area", .strikeOut)] {
+                    guard let hit = doc.findString(word, withOptions: []).first else { throw CocoaError(.fileReadUnknown) }
+                    studio.markup(hit, kind: kind, color: .blue)
+                }
+                studio.undo()
+                try check(doc.page(at: 0)?.annotations.count == 2, "markup undo")
+                studio.redo()
+                let output = try studio.exportData()
+                guard let reopened = PDFDocument(data: output), let page = reopened.page(at: 0) else { throw CocoaError(.fileReadUnknown) }
+                try check(Set(page.annotations.compactMap(\.type)) == ["Highlight", "Underline", "StrikeOut"], "all markup modes persist")
+                try check(reopened.findString("Network Topologies", withOptions: []).count == 9 &&
+                          reopened.findString("02/09/2026", withOptions: []).count == 9 &&
+                          reopened.string?.contains("15/09/2026") == true, "neighbors survive")
+                try check(output.count <= doc.dataRepresentation()!.count, "compression never increases export size")
+            }
+        }
+        await runTest("PDF Studio original save and external change protection") {
+            try await MainActor.run {
+                let url = dir.appendingPathComponent("in-place.pdf")
+                try FileManager.default.copyItem(at: dir.appendingPathComponent("table.pdf"), to: url)
+                let studio = try PDFStudio(source: url)
+                let page = studio.document.page(at: 0)!
+                studio.rotate(page, by: 90)
+                let data = try studio.exportData()
+                try studio.saveOriginal(data)
+                try check(PDFDocument(url: url)?.page(at: 0)?.rotation == 90, "saves to original URL")
+                let external = Data("External version".utf8)
+                try external.write(to: url, options: .atomic)
+                var refused = false
+                do { try studio.saveOriginal(data) } catch { refused = true }
+                let contents = try Data(contentsOf: url)
+                try check(refused && contents == external, "external file preserved")
+            }
+        }
+        await runTest("Fillable PDF templates retain entered values after export") {
+            try await MainActor.run {
+                let studio = try PDFStudio(source: dir.appendingPathComponent("words.pdf"))
+                for template in PDFFormTemplate.allCases {
+                    let page = try template.makePage()
+                    studio.insert([page], at: studio.document.pageCount)
+                    guard let field = page.annotations.first else { throw CocoaError(.fileReadUnknown) }
+                    field.widgetStringValue = "Sample"
+                }
+                let saved = try PDFEngine.openDocument(at: studio.saveCopy(toDownloads: false))
+                try check(saved.pageCount == 4, "three forms inserted")
+                let extracted = try studio.extract(2...3)
+                try check(PDFDocument(data: extracted)?.pageCount == 2 && studio.document.pageCount == 4,
+                          "extraction keeps original pages")
+                let optimized = try studio.exportData(optimizeImages: true)
+                try check(PDFDocument(data: optimized)?.page(at: 1)?.annotations.first?.widgetStringValue == "Sample",
+                          "optional optimization keeps filled fields")
+                for index in 1..<saved.pageCount {
+                    try check(saved.page(at: index)?.annotations.contains { $0.widgetStringValue == "Sample" } == true,
+                              "saved field on form \(index)")
+                }
             }
         }
         await runTest("Scanned PDF Vision OCR, editing and searchable save") {
@@ -283,6 +474,137 @@ struct SazzleVerifyRunner {
                 try check(saved?.annotations.contains(where: { $0.paths?.count == 2 }) == true, "signature is still vector ink")
                 let untouched = try Data(contentsOf: url)
                 try check(url != out && untouched == original, "source remains unchanged")
+            }
+        }
+
+        await runTest("PDF Craft studio (redaction, encryption, flattening, stamps, crop, metadata, Bates, bookmarks, signatures)") {
+            let craftURL = dir.appendingPathComponent("craft.pdf")
+            var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+            guard let ctx = CGContext(craftURL as CFURL, mediaBox: &mediaBox, nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            func drawLine(_ text: String, at pt: CGPoint) {
+                let attr = NSAttributedString(string: text, attributes: [
+                    .font: NSFont(name: "Helvetica", size: 14) ?? NSFont.systemFont(ofSize: 14),
+                    .foregroundColor: NSColor.black
+                ])
+                let line = CTLineCreateWithAttributedString(attr)
+                ctx.textMatrix = .identity
+                ctx.textPosition = pt
+                CTLineDraw(line, ctx)
+            }
+            ctx.beginPDFPage(nil)
+            drawLine("Public Invoice Total", at: CGPoint(x: 60, y: 700))
+            drawLine("SECRET-SSN-999", at: CGPoint(x: 60, y: 620))
+            ctx.endPDFPage()
+            ctx.beginPDFPage(nil)
+            drawLine("Appendix Page Two", at: CGPoint(x: 60, y: 700))
+            ctx.endPDFPage()
+            ctx.closePDF()
+
+            let studio = try PDFStudio(source: craftURL)
+            try check(studio.document.pageCount == 2, "created 2-page PDF for craft tests")
+
+            // Metadata + undo/redo
+            studio.updateMetadata(PDFStudio.DocumentMetadata(title: "Craft Spec", author: "Sazzle", subject: "Audit", keywords: "pdf, craft"))
+            try check(studio.metadata.title == "Craft Spec" && studio.metadata.keywords == "pdf, craft", "metadata updates")
+            studio.undo()
+            try check(studio.metadata.title != "Craft Spec", "metadata undo works")
+            studio.redo()
+            try check(studio.metadata.title == "Craft Spec", "metadata redo works")
+
+            // Bookmarks + outline
+            studio.addBookmark(title: "Summary", pageIndex: 0)
+            studio.addBookmark(title: "Appendix", pageIndex: 1)
+            try check(studio.outlineItems().map(\.title) == ["Summary", "Appendix"], "bookmarks added")
+            studio.undo()
+            try check(studio.outlineItems().map(\.title) == ["Summary"], "bookmark undo works")
+            studio.redo()
+            try check(studio.outlineItems().map(\.title) == ["Summary", "Appendix"], "bookmark redo works")
+
+            // Header/Footer/Bates numbering
+            studio.applyHeaderFooter(left: "Confidential", center: "Page {page}/{total}", right: "{bates}", batesPrefix: "SAZ-", startNumber: 1, isHeader: false)
+            let p0Texts = (studio.document.page(at: 0)?.annotations ?? []).compactMap(\.contents)
+            let p1Texts = (studio.document.page(at: 1)?.annotations ?? []).compactMap(\.contents)
+            try check(p0Texts.contains("Confidential") && p0Texts.contains("Page 1/2") && p0Texts.contains("SAZ-0001"), "page 1 Bates/footer expanded")
+            try check(p1Texts.contains("Page 2/2") && p1Texts.contains("SAZ-0002"), "page 2 Bates/footer expanded")
+
+            // Stamp + Review status
+            let p0 = studio.document.page(at: 0)!
+            let stamp = PDFStudio.makeStamp(title: "approved", color: PDFStudio.StampPreset.approved.color, at: CGPoint(x: 200, y: 500), on: p0)
+            try check(stamp.contents == "APPROVED", "stamp title uppercased")
+            studio.add([(p0, stamp)])
+            studio.updateAnnotation(stamp, contents: "Signed off", status: .accepted)
+            try check(PDFStudio.reviewStatus(of: stamp) == .accepted && stamp.contents == "[Accepted] Signed off", "review status updates")
+
+            // Crop + reset crop
+            let p1 = studio.document.page(at: 1)!
+            studio.crop(p1, to: CGRect(x: 40, y: 40, width: 400, height: 600))
+            try check(p1.bounds(for: .cropBox).size == CGSize(width: 400, height: 600), "page crop applies")
+            studio.resetCrop(p1)
+            try check(p1.bounds(for: .cropBox) == p1.bounds(for: .mediaBox), "crop reset restores mediaBox")
+
+            // Organize pages: duplicate, rotate, delete
+            studio.duplicatePages(at: [1])
+            try check(studio.document.pageCount == 3, "duplicate page adds page")
+            studio.rotatePages(at: [2], by: 90)
+            try check(studio.document.page(at: 2)?.rotation == 90, "rotatePages rotates target")
+            studio.deletePages(at: [2])
+            try check(studio.document.pageCount == 2, "deletePages removes target")
+
+            // Permanent Redaction (stripping vector text + undo/redo)
+            let hits = studio.document.findString("SECRET-SSN-999", withOptions: [])
+            try check(!hits.isEmpty, "secret string exists before redaction")
+            studio.markSelectionForRedaction(hits[0])
+            try check(studio.pendingRedactionCount >= 1, "pending redaction marked")
+            let applied = try studio.applyRedactions(fillColor: .black)
+            try check(applied >= 1 && studio.pendingRedactionCount == 0, "redactions applied")
+            try check(studio.document.findString("SECRET-SSN-999", withOptions: []).isEmpty, "redacted text is permanently stripped from PDF stream")
+            try check(studio.document.string?.contains("Public Invoice Total") == true, "non-redacted text stays searchable")
+            studio.undo()
+            try check(!studio.document.findString("SECRET-SSN-999", withOptions: []).isEmpty, "undo restores pre-redaction page")
+            studio.redo()
+            try check(studio.document.findString("SECRET-SSN-999", withOptions: []).isEmpty, "redo reapplies redaction")
+
+            // Flattening annotations
+            let flatData = try studio.exportData(optimizeImages: false, flattenAnnotations: true)
+            let flatDoc = PDFDocument(data: flatData)
+            try check((flatDoc?.page(at: 0)?.annotations ?? []).isEmpty, "flattenAnnotations burns annotations out of active widgets")
+
+            // Password encryption & permissions
+            let sec = PDFStudio.SecurityOptions(userPassword: "open123", ownerPassword: "admin456", allowPrinting: true, allowCopying: false, allowEditing: false)
+            let lockedData = try studio.exportData(optimizeImages: false, flattenAnnotations: false, security: sec)
+            let lockedDoc = PDFDocument(data: lockedData)
+            try check(lockedDoc?.isEncrypted == true && lockedDoc?.isLocked == true, "exported PDF is encrypted and locked")
+            try check(lockedDoc?.unlock(withPassword: "wrong") == false, "wrong password rejected")
+            try check(lockedDoc?.unlock(withPassword: "open123") == true && lockedDoc?.isLocked == false, "user password unlocks document")
+            try check(lockedDoc?.allowsPrinting == true && lockedDoc?.allowsCopying == false, "access permissions enforced")
+
+            // Signature vault persistence
+            let sigDir = dir.appendingPathComponent("sig-vault")
+            let sig = PDFStudio.SignaturePreset(name: "Alex", strokes: [[CGPoint(x: 10, y: 10), CGPoint(x: 60, y: 30)]], imported: false)
+            PDFStudio.saveSignaturePresets([sig], in: sigDir)
+            try check(PDFStudio.loadSavedSignatures(in: sigDir) == [sig], "signature vault round-trips JSON")
+
+            // Multi-PDF tab queueing in OrbViewModel (never discard other PDFs)
+            let secondPDF = dir.appendingPathComponent("second.pdf")
+            try studio.exportData().write(to: secondPDF)
+            try await MainActor.run {
+                let vm = OrbViewModel(
+                    settingsStore: AppSettingsStore(directory: dir.appendingPathComponent("s")),
+                    historyStore: HistoryStore(directory: dir.appendingPathComponent("h")),
+                    moduleManager: ModuleManager(modelsDir: dir.appendingPathComponent("m"), toolsDir: dir.appendingPathComponent("t"))
+                )
+                vm.openPDFs(paths: [craftURL.path, secondPDF.path], toDownloads: false)
+                guard case .pdfEditor(let firstPath, _) = vm.sidePanel else {
+                    try check(false, "expected pdfEditor panel")
+                    return
+                }
+                try check(firstPath == craftURL.path && vm.consumePendingPDFPaths() == [secondPDF.path], "opening 2 PDFs preserves both tabs")
+                let thirdPDF = dir.appendingPathComponent("third.pdf")
+                try Data(contentsOf: secondPDF).write(to: thirdPDF)
+                vm.openPDFs(paths: [thirdPDF.path], toDownloads: false)
+                try check(vm.consumePendingPDFPaths() == [thirdPDF.path], "opening another PDF while open queues tab instead of discarding")
             }
         }
 
@@ -401,6 +723,61 @@ struct SazzleVerifyRunner {
             try check(est.count == 4, "4 compress level estimates")
             let out = try CompressEngine.compressFile(input: img, level: .strong, outDir: dir, ffmpegPath: nil)
             try check(FileManager.default.fileExists(atPath: out.path), "compressed output exists")
+
+            // Transparent PNG target compress must not bloat using uncompressed VP8L
+            var alphaPixels = [UInt8](repeating: 0, count: 160 * 160 * 4)
+            for y in 0..<160 {
+                for x in 0..<160 {
+                    let i = (y * 160 + x) * 4
+                    alphaPixels[i] = UInt8((x * 255) / 160)
+                    alphaPixels[i + 1] = UInt8((y * 255) / 160)
+                    alphaPixels[i + 2] = 200
+                    alphaPixels[i + 3] = (x + y) % 5 == 0 ? 180 : 255
+                }
+            }
+            let alphaURL = dir.appendingPathComponent("alpha.png")
+            let rawPNG = try ImageEngine.encodeData(ImageEngine.makeCGImage(rgba: alphaPixels, width: 160, height: 160)!, format: "png", quality: 100).data
+            try rawPNG.write(to: alphaURL)
+            let alphaCmp = try CompressEngine.compressFile(input: alphaURL, level: .balanced, outDir: dir, ffmpegPath: nil)
+            try check((alphaCmp.bytesAfter ?? UInt64.max) < UInt64(rawPNG.count), "transparent image compresses smaller (\(alphaCmp.bytesAfter ?? 0) < \(rawPNG.count))")
+
+            // Multi-frame animated GIF compression keeps all frames
+            let gifURL = dir.appendingPathComponent("anim.gif")
+            let gifData = NSMutableData()
+            let gifDest = CGImageDestinationCreateWithData(gifData, "com.compuserve.gif" as CFString, 4, nil)!
+            for k in 0..<4 {
+                CGImageDestinationAddImage(gifDest, makeTestImage(width: 120 + k * 2, height: 90), [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.2]] as CFDictionary)
+            }
+            try check(CGImageDestinationFinalize(gifDest), "created multi-frame gif")
+            try (gifData as Data).write(to: gifURL)
+            let gifCmp = try CompressEngine.compressFile(input: gifURL, level: .strong, outDir: dir, ffmpegPath: nil)
+            let gifSrc = CGImageSourceCreateWithURL(URL(fileURLWithPath: gifCmp.path) as CFURL, nil)!
+            try check(CGImageSourceGetCount(gifSrc) == 4, "animated GIF compression keeps all frames")
+
+            // Searchable PDF compression retains selectable text
+            let txtPDF = dir.appendingPathComponent("invoice.pdf")
+            var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+            let ctx = CGContext(txtPDF as CFURL, mediaBox: &box, nil)!
+            ctx.beginPDFPage(nil)
+            ctx.draw(makeTestImage(width: 400, height: 300), in: CGRect(x: 60, y: 200, width: 480, height: 360))
+            let attr = NSAttributedString(string: "Invoice #9941 Total", attributes: [.font: NSFont.systemFont(ofSize: 16)])
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: 60, y: 700)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.endPDFPage()
+            ctx.closePDF()
+            let pdfCmp = try CompressEngine.compressFile(input: txtPDF, level: .strong, outDir: dir, ffmpegPath: nil)
+            let reopenedPDF = PDFDocument(url: URL(fileURLWithPath: pdfCmp.path))
+            try check(reopenedPDF?.string?.contains("Invoice") == true, "compressed PDF preserves searchable text")
+
+            // ZIP Archive compression
+            let zipURL = dir.appendingPathComponent("bundle.zip")
+            try PureZipWriter.buildZipData(entries: [
+                PureZipWriter.InMemoryEntry(path: "doc.txt", data: Data(repeating: 65, count: 4096)),
+                PureZipWriter.InMemoryEntry(path: "img.png", data: rawPNG)
+            ], password: nil).write(to: zipURL)
+            let zipCmp = try CompressEngine.compressFile(input: zipURL, level: .balanced, outDir: dir, ffmpegPath: nil)
+            try check(FileManager.default.fileExists(atPath: zipCmp.path), "archive compression succeeds")
         }
 
         await runTest("Adversarial Submenu Anti-Jitter Matrix (all rings + motionless dwell + fast sweep)") {
@@ -512,7 +889,7 @@ struct SazzleVerifyRunner {
             try check(verifiedTransitions >= 30, "expected >=30 verified bidirectional nav transitions, tested \(verifiedTransitions)")
 
             // 5) Fast sweep across multiple nav tiles + real async motionless dwell (no follow-up move event!)
-            let liveCat = liveRings[.category]!
+            let liveCat = await MainActor.run { vm.builtRings[.category]! }
             let filesIdx = liveCat.items.firstIndex(where: { $0.nav == .files }) ?? 4
             let tSweep = Date(timeIntervalSince1970: 20_000)
             try await MainActor.run {
@@ -524,9 +901,16 @@ struct SazzleVerifyRunner {
                 // Land motionless on Files using wall-clock timer (zero extra mouseMoved calls):
                 vm.updatePointer(pointInStage: stagePoint(ring: liveCat, index: filesIdx), isDrag: false, now: Date())
             }
-            try await Task.sleep(nanoseconds: 320_000_000)
+            var openedFiles = false
+            for _ in 0..<15 {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                if await MainActor.run(body: { vm.ringId == .files }) {
+                    openedFiles = true
+                    break
+                }
+            }
             try await MainActor.run {
-                try check(vm.ringId == .files, "motionless background dwell task must open .files cleanly")
+                try check(openedFiles, "motionless background dwell task must open .files cleanly (got \(vm.ringId.rawValue))")
                 vm.closePicking(markConsumed: false)
             }
         }
